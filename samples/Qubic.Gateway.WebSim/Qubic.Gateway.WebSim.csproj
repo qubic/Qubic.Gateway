@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>Qubic.Gateway.WebSim</RootNamespace>
+    <AssemblyName>qubic-gateway-websim</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Qubic.Gateway.Core/Qubic.Gateway.Core.csproj" />
+  </ItemGroup>
+</Project>

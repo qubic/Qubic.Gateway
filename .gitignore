@@ -1,0 +1,6 @@
+bin/
+obj/
+*.user
+gateway-state.json
+*.tmp
+.env

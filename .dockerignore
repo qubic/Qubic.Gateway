@@ -1,0 +1,13 @@
+**/bin
+**/obj
+**/.git
+**/.gitignore
+**/.env
+**/*.user
+**/gateway-state.json
+**/*.db
+# only the WebSim sample is used by a Dockerfile; keep the others out of context
+samples/Qubic.Gateway.Demo
+samples/Qubic.Gateway.Scenarios
+docs
+README.md

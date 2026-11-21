@@ -1,0 +1,75 @@
+# Qubic.Gateway. Structured audit log → console + a rolling file on the volume.
+# Copy .env.example to .env and fill in secrets before `docker compose up`.
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: src/Qubic.Gateway/Dockerfile
+    image: qubiccore/gateway:latest
+    restart: unless-stopped
+    environment:
+      # --- Verification sources ---------------------------------------------
+      QG_RPC_URL: ${QG_RPC_URL:-https://rpc.qubic.org}
+      QG_BOB_URL: ${QG_BOB_URL:-}              # empty → the two public Bobs
+      QG_MIN_SOURCES: ${QG_MIN_SOURCES:-}      # empty → min(2, #sources)
+      # --- Secrets (see .env; omit seeds for deposit-only / seedless) --------
+      QG_HOT_SEED: ${QG_HOT_SEED:-}
+      QG_MASTER_SECRET: ${QG_MASTER_SECRET:-}
+      QG_API_KEY: ${QG_API_KEY:-}
+      # --- Webhooks ----------------------------------------------------------
+      QG_WEBHOOK_URL: ${QG_WEBHOOK_URL:-}
+      QG_WEBHOOK_SECRET: ${QG_WEBHOOK_SECRET:-}
+      # --- Tick targeting ----------------------------------------------------
+      QG_AUTO_TICK_OFFSET: ${QG_AUTO_TICK_OFFSET:-true}
+      QG_AUTO_LEAD_SECONDS: ${QG_AUTO_LEAD_SECONDS:-10}
+      QG_TICK_OFFSET: ${QG_TICK_OFFSET:-8}     # fixed offset when auto is off
+      QG_MAX_RESENDS: ${QG_MAX_RESENDS:-10}    # resends on a missed tick (resending is safe: ticks are final)
+      # Direct core-peer broadcast (native protocol) — best propagation coverage.
+      QG_PEER_DNS: ${QG_PEER_DNS:-corenet.qubic.li}  # A-record bootstrap for core peers; 'none' disables
+      QG_PEER_COUNT: ${QG_PEER_COUNT:-3}             # peers to broadcast to (0 disables)
+      QG_PEERS: ${QG_PEERS:-}                        # explicit host[:port] list; overrides DNS bootstrap
+      # --- Deposit detection -------------------------------------------------
+      QG_DEPOSIT_MODE: ${QG_DEPOSIT_MODE:-auto}
+      # --- Storage & logging (on the /data volume) ---------------------------
+      QG_STATE_FILE: /data/gateway.db
+      QG_LOG_FILE: /data/logs/gateway-.log     # rolling daily audit log
+      ASPNETCORE_URLS: http://0.0.0.0:8080
+    ports:
+      - "127.0.0.1:8085:8080"          # bind to loopback; front with a TLS proxy
+    volumes:
+      - gwdata:/data                    # only writable path
+    tmpfs:
+      - /tmp
+    read_only: true                     # immutable root filesystem
+    cap_drop: [ALL]                     # no Linux capabilities
+    security_opt:
+      - no-new-privileges:true
+
+  # The simulator submits REAL transactions with whatever seed it is given and has no
+  # API-key gate of its own. It is therefore OPT-IN (`docker compose --profile sim up`)
+  # and takes SEPARATE, sim-only credentials — NEVER the gateway's live QG_HOT_SEED /
+  # QG_MASTER_SECRET. Leave QG_SIM_* unset to run the UI with signing disabled.
+  websim:
+    profiles: ["sim"]
+    build:
+      context: .
+      dockerfile: samples/Qubic.Gateway.WebSim/Dockerfile
+    image: qubiccore/gateway-websim:latest
+    restart: unless-stopped
+    environment:
+      QG_RPC_URL: ${QG_RPC_URL:-https://rpc.qubic.org}
+      QG_BOB_URL: ${QG_BOB_URL:-}
+      QG_HOT_SEED: ${QG_SIM_HOT_SEED:-}         # separate sim seed; NOT the live hot wallet
+      QG_MASTER_SECRET: ${QG_SIM_MASTER_SECRET:-}
+      ASPNETCORE_URLS: http://0.0.0.0:8080
+    ports:
+      - "127.0.0.1:8090:8080"           # Simulator UI at http://localhost:8090
+    tmpfs:
+      - /tmp                             # ephemeral sim state
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  gwdata:

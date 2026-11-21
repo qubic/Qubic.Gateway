@@ -1,0 +1,15 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/Qubic.Gateway.Demo/Qubic.Gateway.Demo.csproj" />
+    <Project Path="samples/Qubic.Gateway.Scenarios/Qubic.Gateway.Scenarios.csproj" />
+    <Project Path="samples/Qubic.Gateway.WebSim/Qubic.Gateway.WebSim.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/Qubic.Gateway.Core/Qubic.Gateway.Core.csproj" />
+    <Project Path="src/Qubic.Gateway.Signer/Qubic.Gateway.Signer.csproj" />
+    <Project Path="src/Qubic.Gateway/Qubic.Gateway.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Qubic.Gateway.Tests/Qubic.Gateway.Tests.csproj" />
+  </Folder>
+</Solution>

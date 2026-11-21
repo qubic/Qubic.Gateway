@@ -1,0 +1,210 @@
+@page "/"
+@rendermode InteractiveServer
+@inject SimState Sim
+@inject IJSRuntime JS
+@implements IDisposable
+
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Qubic Gateway <span class="muted">· Exchange Operations Simulator</span></h1>
+      <div class="muted small">RPC + Bob multi-source verification · policy @Sim.Config.MinAgreeingSources-of-@Sim.Sources.Count</div>
+    </div>
+    <div class="status @(InAgreement ? "ok" : "bad")">
+      <div class="big">@(Sim.Consensus?.AgreedTick.ToString("N0") ?? "—")</div>
+      <div>@(InAgreement ? "IN AGREEMENT" : "DEGRADED") · @LiveCount/@Sim.Sources.Count live</div>
+      <div class="tiny">target tick +@Sim.OffsetPreview.offset &nbsp;(@Sim.OffsetPreview.mode)</div>
+    </div>
+  </header>
+
+  <section class="sources">
+    @for (int i = 0; i < Sim.Sources.Count; i++)
+    {
+      var s = Sim.Sources[i];
+      var r = Reading(s.Name);
+      var state = s.Offline ? "offline" : !(r?.Live ?? false) ? "down" : s.TickLag > 0 ? "lag" : "live";
+      <div class="card src @state">
+        <div class="src-name">@s.Name</div>
+        <div class="src-tick">@(r is { Live: true } rr ? rr.Tick.ToString("N0") : "—")</div>
+        <div class="src-badge">@state.ToUpperInvariant()@(s.TickLag > 0 ? $" −{s.TickLag}" : "")</div>
+        <div class="src-ctl">
+          <button @onclick="() => Sim.ToggleOffline(s)">@(s.Offline ? "Bring online" : "Take offline")</button>
+          <span>
+            <input type="number" min="0" style="width:4rem"
+                   value="@LagInput(s.Name)" @onchange="e => SetLagInput(s.Name, e.Value?.ToString())" />
+            <button @onclick="() => Sim.SetLag(s, LagInput(s.Name))">Lag</button>
+          </span>
+        </div>
+      </div>
+    }
+  </section>
+
+  <div class="card tick-cfg">
+    <h2>Tick targeting</h2>
+    <div class="tick-cfg-row">
+      <label class="switch">
+        <input type="checkbox" checked="@Sim.AutoOffset" @onchange="e => Sim.SetAutoOffset((bool)(e.Value ?? false))" />
+        Auto offset (from network speed)
+      </label>
+      <span class="muted small">
+        network @(Sim.EstimatedTickMs is double ms ? $"{ms:0} ms/tick" : "measuring…")
+        · effective offset <b>@Sim.OffsetPreview.offset</b> ticks
+        <span class="tiny">(@Sim.OffsetPreview.mode)</span>
+      </span>
+      <span class="manual @(Sim.AutoOffset ? "off" : "")">
+        manual offset
+        <input type="number" min="3" style="width:4rem"
+               value="@Sim.ManualOffset" @onchange="e => Sim.SetManualOffset(int.TryParse(e.Value?.ToString(), out var n) ? n : 3)"
+               disabled="@Sim.AutoOffset" />
+        <span class="tiny">(min 3)</span>
+      </span>
+    </div>
+  </div>
+
+  <div class="cols">
+    <div class="col">
+      <div class="card">
+        <h2>Hot wallet</h2>
+        <div class="mono tiny">@Short(Sim.HotWalletId)</div>
+        <div class="big">@(Sim.HotBalance is long hb ? hb.ToString("N0") + " QU" : (Sim.SignerEnabled ? "…" : "no seed"))</div>
+        <label class="switch small">
+          <input type="checkbox" checked="@Sim.AutoSweep" @onchange="e => Sim.SetAutoSweep((bool)(e.Value ?? false))" disabled="@(!Sim.SignerEnabled)" />
+          Auto-sweep credited deposits → hot wallet
+        </label>
+      </div>
+
+      <div class="card">
+        <h2>Users &amp; deposit addresses</h2>
+        @if (!Sim.AddressesEnabled) { <p class="muted small">Set QG_MASTER_SECRET to derive addresses.</p> }
+        <div class="row">
+          <input placeholder="userId (e.g. alice)" @bind="_newUser" @bind:event="oninput" />
+          <button @onclick="async () => { await Sim.CreateUser(_newUser); _newUser = string.Empty; }" disabled="@(!Sim.AddressesEnabled)">Create</button>
+        </div>
+        <table>
+          @foreach (var u in Sim.Users)
+          {
+            <tr>
+              <td>
+                <div class="u-head"><b>@u.UserId</b>
+                  <span class="bal">@(Sim.BalanceOf(u.Identity) is long b ? b + " QU" : "—")</span></div>
+                <div class="addr-row">
+                  <span class="addr mono tiny" title="deposit address — send QU here from any wallet">@u.Identity</span>
+                  <button class="copy" @onclick="() => Copy(u.UserId, u.Identity)">@(_copied == u.UserId ? "✓ copied" : "copy")</button>
+                </div>
+                <div class="u-actions">
+                  <button class="ghost" @onclick="() => Sim.FundDeposit(u.Identity, 1)" disabled="@(!Sim.SignerEnabled)">Fund 1 (from hot)</button>
+                  <button class="ghost" @onclick="() => Sim.SweepUser(u.UserId)" disabled="@(!Sim.SignerEnabled)">Sweep → hot</button>
+                </div>
+              </td>
+            </tr>
+          }
+        </table>
+        <p class="muted tiny">"Fund" injects a deposit (hot → deposit address, standing in for an external sender). "Sweep" moves the deposit address balance to the hot wallet — the real exchange consolidation step.</p>
+      </div>
+
+      <div class="card">
+        <h2>Withdraw</h2>
+        @if (!Sim.SignerEnabled) { <p class="muted small">Set QG_HOT_SEED to enable sends.</p> }
+        <div class="row">
+          <input placeholder="destination identity (60 chars)" @bind="_wTo" />
+        </div>
+        <div class="row">
+          <input type="number" min="1" style="width:7rem" @bind="_wAmt" />
+          <button @onclick="() => Sim.Withdraw(_wTo, _wAmt)" disabled="@(!Sim.SignerEnabled)">Send</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="col">
+      <div class="card">
+        <h2>Withdrawals</h2>
+        <table>
+          <tr class="muted small"><th>amount</th><th>→ dest</th><th>state</th><th>resends</th></tr>
+          @foreach (var w in _withdrawals)
+          {
+            <tr>
+              <td>@w.Amount QU</td>
+              <td class="mono tiny">@Short(w.ToIdentity)</td>
+              <td><span class="pill @w.State.ToString().ToLowerInvariant()">@w.State</span></td>
+              <td class="right">@w.Resends</td>
+            </tr>
+          }
+        </table>
+      </div>
+      <div class="card">
+        <h2>Deposits</h2>
+        <table>
+          <tr class="muted small"><th>user</th><th>amount</th><th>state</th><th>tx</th></tr>
+          @foreach (var d in _deposits)
+          {
+            <tr>
+              <td>@d.UserId</td>
+              <td>@d.Amount QU</td>
+              <td><span class="pill @d.State.ToString().ToLowerInvariant()">@d.State</span></td>
+              <td class="mono tiny">@Short(d.TxHash)</td>
+            </tr>
+          }
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Audit / event log</h2>
+    <div class="log">
+      @lock (Sim.Log) { foreach (var line in Sim.Log.Take(40)) { <div>@line</div> } }
+    </div>
+  </div>
+</div>
+
+@code {
+  private List<WithdrawalRecord> _withdrawals = new();
+  private List<DepositRecord> _deposits = new();
+  private readonly Dictionary<string, int> _lag = new();
+  private string _newUser = string.Empty;
+  private string _wTo = string.Empty;
+  private long _wAmt = 1;
+  private bool _busy;
+
+  private bool InAgreement => Sim.Consensus?.InAgreement ?? false;
+  private int LiveCount => Sim.Consensus?.LiveSources ?? 0;
+
+  private TickReading? Reading(string name)
+  {
+    if (Sim.Consensus is null) return null;
+    foreach (var r in Sim.Consensus.Readings) if (r.Name == name) return r;
+    return null;
+  }
+
+  private int LagInput(string name) => _lag.TryGetValue(name, out var v) ? v : 0;
+  private void SetLagInput(string name, string? v) => _lag[name] = int.TryParse(v, out var n) ? n : 0;
+
+  protected override void OnInitialized() => Sim.OnChange += OnChange;
+
+  private async void OnChange()
+  {
+    if (_busy) { await InvokeAsync(StateHasChanged); return; }
+    _busy = true;
+    try
+    {
+      _withdrawals = (await Sim.GetWithdrawals()).OrderByDescending(w => w.CreatedUtc).Take(12).ToList();
+      _deposits = (await Sim.GetDeposits()).OrderByDescending(d => d.Tick).Take(12).ToList();
+      await InvokeAsync(StateHasChanged);
+    }
+    finally { _busy = false; }
+  }
+
+  private string? _copied;
+  private async Task Copy(string userId, string identity)
+  {
+    try { await JS.InvokeVoidAsync("navigator.clipboard.writeText", identity); } catch { }
+    _copied = userId;
+    await InvokeAsync(StateHasChanged);
+    await Task.Delay(1500);
+    if (_copied == userId) { _copied = null; await InvokeAsync(StateHasChanged); }
+  }
+
+  public void Dispose() => Sim.OnChange -= OnChange;
+
+  private static string Short(string? h) => string.IsNullOrEmpty(h) ? "—" : h.Length <= 14 ? h : $"{h[..8]}…{h[^4..]}";
+}

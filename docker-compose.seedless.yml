@@ -1,0 +1,55 @@
+# Seedless deployment: the gateway holds NO secrets. A separate signer service
+# holds the hot seed + deposit master secret and is reachable only on the
+# internal network (no host port). Run with:
+#   docker compose -f docker-compose.seedless.yml up -d --build
+services:
+  signer:
+    build:
+      context: .
+      dockerfile: src/Qubic.Gateway.Signer/Dockerfile
+    image: qubiccore/gateway-signer:latest
+    restart: unless-stopped
+    environment:
+      QG_HOT_SEED: ${QG_HOT_SEED:?QG_HOT_SEED is required for the signer}
+      QG_MASTER_SECRET: ${QG_MASTER_SECRET:-}
+      # Required: the signer holds the seeds and refuses to start unauthenticated.
+      QG_SIGNER_KEY: ${QG_SIGNER_KEY:?QG_SIGNER_KEY is required — the signer will not sign without it}
+      ASPNETCORE_URLS: http://0.0.0.0:8080
+    # no `ports:` — only the gateway reaches it, over the internal compose network
+    tmpfs: [/tmp]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  gateway:
+    build:
+      context: .
+      dockerfile: src/Qubic.Gateway/Dockerfile
+    image: qubiccore/gateway:latest
+    restart: unless-stopped
+    environment:
+      QG_RPC_URL: ${QG_RPC_URL:-https://rpc.qubic.org}
+      QG_BOB_URL: ${QG_BOB_URL:-}
+      # NO QG_HOT_SEED / QG_MASTER_SECRET here — this process is seedless.
+      QG_SIGNER_URL: http://signer:8080
+      QG_SIGNER_KEY: ${QG_SIGNER_KEY:?QG_SIGNER_KEY is required — the gateway must authenticate to the signer}
+      # Required: a seedless gateway can move funds via the signer, so the /v1 API must be authenticated.
+      QG_API_KEY: ${QG_API_KEY:?QG_API_KEY is required to protect the fund-moving /v1 API}
+      QG_WEBHOOK_URL: ${QG_WEBHOOK_URL:-}
+      QG_WEBHOOK_SECRET: ${QG_WEBHOOK_SECRET:-}
+      QG_LOG_FILE: /data/logs/gateway-.log   # rolling daily audit log on the volume
+      ASPNETCORE_URLS: http://0.0.0.0:8080
+      QG_STATE_FILE: /data/gateway.db
+    ports:
+      - "127.0.0.1:8085:8080"
+    volumes:
+      - gwdata:/data
+    tmpfs: [/tmp]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      signer: { condition: service_started }
+
+volumes:
+  gwdata:
