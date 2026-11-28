@@ -2,6 +2,8 @@
 # ---- build stage ----
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
+# root Directory.Build.props carries the release version (see the gateway Dockerfile).
+COPY Directory.Build.props .
 COPY ["src/Qubic.Gateway.Core/Qubic.Gateway.Core.csproj", "src/Qubic.Gateway.Core/"]
 COPY ["samples/Qubic.Gateway.WebSim/Qubic.Gateway.WebSim.csproj", "samples/Qubic.Gateway.WebSim/"]
 RUN dotnet restore "samples/Qubic.Gateway.WebSim/Qubic.Gateway.WebSim.csproj"
@@ -15,7 +17,7 @@ RUN dotnet publish "samples/Qubic.Gateway.WebSim/Qubic.Gateway.WebSim.csproj" \
 
 # ---- runtime stage (chiseled, non-root, shell-less) ----
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime
-ARG VERSION=0.1.0
+ARG VERSION=0.0.1
 LABEL org.opencontainers.image.title="Qubic.Gateway Web Simulator" \
       org.opencontainers.image.description="Blazor dashboard over the Qubic.Gateway engine — live multi-source consensus, deposits/withdrawals and fault injection. Demo UI." \
       org.opencontainers.image.version="${VERSION}" \

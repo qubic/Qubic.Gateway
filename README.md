@@ -57,9 +57,9 @@ does) use `docker-compose.seedless.yml` — see [Seedless mode](#seedless-mode).
 
 | Tag | What |
 |---|---|
-| `qubiccore/gateway:latest` | current build (no versioned release has been published yet) |
-| `qubiccore/gateway-websim:latest` | the web simulator (demo UI) |
-| `qubiccore/gateway-signer:latest` | the remote signer for [seedless mode](#seedless-mode) |
+| `qubiccore/gateway:latest` · `:0.0.1` | the gateway — current release `0.0.1` |
+| `qubiccore/gateway-websim:latest` · `:0.0.1` | the web simulator (demo UI) |
+| `qubiccore/gateway-signer:latest` · `:0.0.1` | the remote signer for [seedless mode](#seedless-mode) |
 
 ---
 
