@@ -77,6 +77,7 @@ try
         TickOffset = uint.TryParse(S("QG_TICK_OFFSET"), out var to) ? to : 8,
         AutoResend = !string.Equals(S("QG_AUTO_RESEND"), "false", StringComparison.OrdinalIgnoreCase),
         MaxResends = int.TryParse(S("QG_MAX_RESENDS"), out var mr) ? mr : 10,
+        RejectUnderfundedWithdrawals = string.Equals(S("QG_REJECT_UNDERFUNDED"), "true", StringComparison.OrdinalIgnoreCase),
         // Direct core-peer broadcast (native protocol). Explicit QG_PEERS wins; else
         // bootstrap from QG_PEER_DNS (default corenet.qubic.li) and use QG_PEER_COUNT.
         PeerEndpoints = S("QG_PEERS") is { } pe && pe.Trim().Length > 0
@@ -303,6 +304,9 @@ try
             var rec = await engine.Withdrawals.WithdrawAsync(req.IdempotencyKey, req.ToIdentity!, req.Amount, ct);
             return Results.Accepted($"/v1/withdrawals/{rec.IdempotencyKey}", rec);
         }
+        // Fail-fast underfunding guard (QG_REJECT_UNDERFUNDED): the hot wallet can't cover it —
+        // 422 Unprocessable Entity (the request is well-formed but can't be acted on right now).
+        catch (InsufficientBalanceException ex) { return Results.Problem(ex.Message, statusCode: StatusCodes.Status422UnprocessableEntity); }
         // Reusing an idempotency key for a DIFFERENT amount/destination: a client
         // conflict, not a server fault — 409 (the basic args are pre-validated above).
         catch (ArgumentException ex) { return Results.Problem(ex.Message, statusCode: StatusCodes.Status409Conflict); }

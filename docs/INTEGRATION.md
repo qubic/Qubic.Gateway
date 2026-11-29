@@ -115,6 +115,12 @@ POST /v1/withdrawals
 - The gateway chooses the target tick, broadcasts across sources, and
   **auto-resends with a fresh tick** if it misses. Ticks are final, so at most
   one attempt ever lands — you never juggle multiple tx hashes.
+- **Underfunded:** by default a withdrawal larger than the hot-wallet balance is
+  accepted and the chain settles it as `failed` (included, `moneyFlew=false`) — it
+  is **not** retried (a `failed`/included tx is terminal; only a *miss* resends).
+  Set `QG_REJECT_UNDERFUNDED=true` to instead reject it up front with **`422`** when
+  the balance is quorum-verified short (advisory — an unverifiable balance still
+  passes through to the chain).
 
 Settlement arrives as a webhook (or poll `GET /v1/withdrawals/{key}`):
 

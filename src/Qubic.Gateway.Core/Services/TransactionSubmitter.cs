@@ -80,6 +80,14 @@ public sealed class TransactionSubmitter
     }
 
     /// <summary>
+    /// Quorum-verify the balance of the signing (hot) identity. Used by the optional pre-send
+    /// underfunding guard; returns the full verdict so the caller can tell "verified and short"
+    /// from "could not be verified" (the latter must not block a withdrawal).
+    /// </summary>
+    public Task<BalanceVerdict> VerifyHotBalanceAsync(CancellationToken ct) =>
+        _verifier.VerifyBalanceAsync(_signer.SourceIdentity, ct);
+
+    /// <summary>
     /// Send and confirm a transfer. <paramref name="onProgress"/> is a per-call
     /// callback (safe under concurrency, unlike the shared event).
     /// <paramref name="onAttemptPrepared"/> is awaited with (hash, targetTick, attempt)

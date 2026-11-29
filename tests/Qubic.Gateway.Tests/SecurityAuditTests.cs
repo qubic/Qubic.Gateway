@@ -15,12 +15,13 @@ namespace Qubic.Gateway.Tests;
 /// </summary>
 public class SecurityAuditTests
 {
-    private static GatewayConfig Cfg(TimeSpan? trackMax = null) => new()
+    private static GatewayConfig Cfg(TimeSpan? trackMax = null, bool rejectUnderfunded = false) => new()
     {
         RpcUrl = "x", BobUrls = new[] { "a" }, MinAgreeingSources = 2, TickAgreementTolerance = 3,
         AutoTickOffset = false, TickOffset = 3, ExpiryGraceTicks = 3, AutoResend = true, MaxResends = 3,
         TrackPollInterval = TimeSpan.FromMilliseconds(20),
-        TrackMaxDuration = trackMax ?? TimeSpan.FromMinutes(10)
+        TrackMaxDuration = trackMax ?? TimeSpan.FromMinutes(10),
+        RejectUnderfundedWithdrawals = rejectUnderfunded
     };
 
     private static (FakeSource a, FakeSource b, TransactionSubmitter sub, FakeSigner signer) Env(GatewayConfig cfg, uint tick = 1000)
@@ -157,6 +158,69 @@ public class SecurityAuditTests
         Assert.NotSame(call, done); // still tracking after 5x the cap — a halt is not "indeterminate"
         cts.Cancel();
         try { await call; } catch (OperationCanceledException) { }
+    }
+
+    // ---- Underfunding guard (QG_REJECT_UNDERFUNDED), default off -----------------------------
+
+    [Fact]
+    public async Task Underfunded_withdrawal_is_rejected_when_the_guard_is_on()
+    {
+        var cfg = Cfg(rejectUnderfunded: true);
+        var (a, b, sub, _) = Env(cfg);
+        a.Balance = 50; b.Balance = 50;                 // quorum-verified hot balance = 50
+        var store = new InMemoryStateStore();
+        var svc = new WithdrawalService(sub, store, cfg);
+        svc.UseBackgroundToken(CancellationToken.None);
+
+        await Assert.ThrowsAsync<InsufficientBalanceException>(
+            () => svc.WithdrawAsync("k", TestIds.New().Identity, 100, default));
+        Assert.Null(await store.GetWithdrawalAsync("k", default)); // key NOT claimed → a retry after top-up works
+        Assert.Empty(a.Broadcasts);                                // nothing signed/broadcast
+    }
+
+    [Fact]
+    public async Task Underfunded_withdrawal_is_accepted_when_the_guard_is_off()
+    {
+        // Default behavior: no pre-check — the request is accepted and the chain decides (moneyFlew=false).
+        var cfg = Cfg(); // guard off
+        var (a, b, sub, _) = Env(cfg);
+        a.Balance = 50; b.Balance = 50;
+        a.OnBroadcast = s => { a.SetTx(s.Hash, TxState.Confirmed); b.SetTx(s.Hash, TxState.Confirmed); }; // resolve the bg task
+        var svc = new WithdrawalService(sub, store: new InMemoryStateStore(), cfg);
+        svc.UseBackgroundToken(CancellationToken.None);
+
+        var rec = await svc.WithdrawAsync("k", TestIds.New().Identity, 100, default);
+        Assert.Equal(TxState.Pending, rec.State); // accepted, not rejected
+    }
+
+    [Fact]
+    public async Task Sufficient_balance_passes_the_guard()
+    {
+        var cfg = Cfg(rejectUnderfunded: true);
+        var (a, b, sub, _) = Env(cfg);
+        a.Balance = 100; b.Balance = 100;
+        a.OnBroadcast = s => { a.SetTx(s.Hash, TxState.Confirmed); b.SetTx(s.Hash, TxState.Confirmed); };
+        var svc = new WithdrawalService(sub, store: new InMemoryStateStore(), cfg);
+        svc.UseBackgroundToken(CancellationToken.None);
+
+        var rec = await svc.WithdrawAsync("k", TestIds.New().Identity, 100, default);
+        Assert.Equal(TxState.Pending, rec.State);
+    }
+
+    [Fact]
+    public async Task An_unverifiable_balance_never_blocks_even_with_the_guard_on()
+    {
+        // Sources disagree on the balance → not quorum-verified. The guard is advisory, so it must
+        // NOT block (a source hiccup can't take withdrawals offline); the chain stays the backstop.
+        var cfg = Cfg(rejectUnderfunded: true);
+        var (a, b, sub, _) = Env(cfg);
+        a.Balance = 50; b.Balance = 999;               // disagree → VerifyBalance not Accepted
+        a.OnBroadcast = s => { a.SetTx(s.Hash, TxState.Confirmed); b.SetTx(s.Hash, TxState.Confirmed); };
+        var svc = new WithdrawalService(sub, store: new InMemoryStateStore(), cfg);
+        svc.UseBackgroundToken(CancellationToken.None);
+
+        var rec = await svc.WithdrawAsync("k", TestIds.New().Identity, 100, default);
+        Assert.Equal(TxState.Pending, rec.State); // accepted despite 100 > 50, because balance couldn't be verified
     }
 
     private static async Task<WithdrawalRecord> WaitAsync(IStateStore store, string key, Func<WithdrawalRecord, bool> until, int timeoutMs = 2000)

@@ -48,6 +48,22 @@ public sealed class WithdrawalService
         if (InputLimits.ValidateAmount(amount) is { } aErr) throw new ArgumentException(aErr);
         if (!QubicIdentity.TryParse(toIdentity, out var dest)) throw new ArgumentException("Invalid destination identity.");
 
+        // Optional fail-fast underfunding guard (QG_REJECT_UNDERFUNDED). Only for GENUINELY NEW
+        // requests (a replay of an existing key must return that record, not be re-judged on a
+        // balance that may since have moved), and only when the balance could actually be
+        // quorum-verified — an unverifiable balance never blocks, so a source hiccup can't take
+        // withdrawals offline. The on-chain moneyFlew=false outcome remains the real backstop.
+        if (_cfg.RejectUnderfundedWithdrawals &&
+            await _store.GetWithdrawalAsync(idempotencyKey, ct).ConfigureAwait(false) is null)
+        {
+            var bal = await _submitter.VerifyHotBalanceAsync(ct).ConfigureAwait(false);
+            if (bal.Accepted && bal.Amount < amount)
+            {
+                _log.LogWarning("Withdrawal REJECTED (underfunded) key={Key} requested={Amount} hotBalance={Balance}", idempotencyKey, amount, bal.Amount);
+                throw new InsufficientBalanceException(bal.Amount, amount);
+            }
+        }
+
         var record = new WithdrawalRecord
         {
             IdempotencyKey = idempotencyKey,

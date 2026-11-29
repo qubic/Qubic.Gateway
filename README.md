@@ -80,6 +80,7 @@ does) use `docker-compose.seedless.yml` — see [Seedless mode](#seedless-mode).
 | `QG_AUTO_LEAD_SECONDS` | desired wall-clock lead in seconds when auto is on (default `10`) |
 | `QG_TICK_OFFSET` | fixed offset used when auto is off (hard minimum `3`) |
 | `QG_MAX_RESENDS` | resends on a missed tick before giving up (default `10`; resending is safe — ticks are final) |
+| `QG_REJECT_UNDERFUNDED` | `true` to reject a withdrawal with `422` when the hot wallet's verified balance can't cover it (default `false`; advisory — chain `moneyFlew=false` stays the backstop) |
 | `QG_PEER_DNS` | DNS name whose A records bootstrap direct core peers to broadcast to (default `corenet.qubic.li`; `none` disables) |
 | `QG_PEER_COUNT` | how many core peers to broadcast to (default `3`; `0` disables the peer path) |
 | `QG_PEERS` | explicit core-peer endpoints `host[:port]` (comma-separated); overrides DNS bootstrap |
@@ -223,7 +224,7 @@ it. Requires the .NET 10 SDK.
 
 ```bash
 dotnet build -c Release          # build the solution
-dotnet test                      # 148 tests, no network (see below)
+dotnet test                      # 153 tests, no network (see below)
 docker compose up -d --build     # build the images locally instead of pulling
 
 # minimal console reference (tick / balance / address / watch / withdraw / status)
@@ -246,7 +247,7 @@ QG_HOT_SEED=<seed> dotnet run -- withdraw <toIdentity> <amount>
 
 ### Tests
 
-`tests/Qubic.Gateway.Tests` (xUnit, 148 tests, no network) covers the money-path
+`tests/Qubic.Gateway.Tests` (xUnit, 153 tests, no network) covers the money-path
 logic with in-memory fakes: multi-source agreement / 2-of-3 quorum /
 disagreement, tx verification and the "definitively missed" rule, auto/manual
 tick offset and the hard floor of 3, config validation, withdrawal

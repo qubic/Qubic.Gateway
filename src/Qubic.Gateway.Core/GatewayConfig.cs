@@ -80,6 +80,16 @@ public sealed class GatewayConfig
     /// <summary>Max tick spread allowed between sources for them to count as "agreeing" on head.</summary>
     public uint TickAgreementTolerance { get; init; } = 3;
 
+    /// <summary>
+    /// Optional fail-fast guard: when true, a NEW withdrawal whose amount exceeds the hot wallet's
+    /// quorum-verified balance is rejected up front (HTTP 422) instead of being broadcast as a tx
+    /// that the chain would include with <c>moneyFlew=false</c> and report as failed. Advisory only
+    /// — an unverifiable balance never blocks, and concurrent drains can still make a passing check
+    /// fail on-chain, so chain truth stays authoritative. Default OFF (saves a balance read per
+    /// withdrawal); enable with QG_REJECT_UNDERFUNDED=true.
+    /// </summary>
+    public bool RejectUnderfundedWithdrawals { get; init; } = false;
+
     // --- Resend ----------------------------------------------------------
     public bool AutoResend { get; init; } = true;
     /// <summary>Max resends on a missed tick before giving up. Higher = more fault-tolerant under load (each resend targets a fresh tick; resending is safe because ticks are final).</summary>
