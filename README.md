@@ -75,7 +75,7 @@ does) use `docker-compose.seedless.yml` — see [Seedless mode](#seedless-mode).
 | `QG_API_KEY` | key clients must send as `X-API-Key` on `/v1/*`. Required when a hot wallet is configured — the gateway refuses to start without it unless `QG_ALLOW_NO_AUTH=true` |
 | `QG_ALLOW_NO_AUTH` | `true` to run the fund-moving `/v1` API with no `QG_API_KEY` (dev / trusted-network only) |
 | `QG_WEBHOOK_URL` | where deposit/withdrawal events are POSTed |
-| `QG_WEBHOOK_SECRET` | HMAC-SHA256 key for the `X-Qubic-Signature` on webhooks |
+| `QG_WEBHOOK_SECRET` | HMAC-SHA256 key for the `X-Qubic-Signature` on webhooks (required, ≥16 bytes, when `QG_WEBHOOK_URL` is set) |
 | `QG_AUTO_TICK_OFFSET` | `true` (default): derive the target-tick offset from measured network speed |
 | `QG_AUTO_LEAD_SECONDS` | desired wall-clock lead in seconds when auto is on (default `10`) |
 | `QG_TICK_OFFSET` | fixed offset used when auto is off (hard minimum `3`) |
@@ -189,6 +189,17 @@ curl in the image); patched SQLite native lib; port bound to loopback (front
 with a TLS proxy). The hot-wallet signer is pluggable (`ISigner`) — swap the
 in-process seed for an HSM/KMS/remote signer so the gateway never holds the seed.
 
+Fail-closed and bounded by design: the API refuses to start without `QG_API_KEY`
+(the signer without `QG_SIGNER_KEY`), and refuses to start with a webhook URL but
+no/short `QG_WEBHOOK_SECRET` (an empty HMAC key is publicly forgeable). Bearer-key
+checks are constant-time. Request bodies, `userId`/idempotency-key lengths and
+transfer amounts are bounded (the signer additionally rejects absurd amounts and
+only signs a deposit sweep to the hot wallet). Outbound HTTP never auto-follows
+redirects, so the signer key / signed webhook body can't be bounced to another
+host. A graceful shutdown mid-withdrawal leaves the record **Pending** for
+restart reconciliation — never a fabricated `Failed` settlement that an integrator
+could act on (which would double-credit).
+
 ---
 
 ## The web simulator
@@ -212,7 +223,7 @@ it. Requires the .NET 10 SDK.
 
 ```bash
 dotnet build -c Release          # build the solution
-dotnet test                      # 125 tests, no network (see below)
+dotnet test                      # 148 tests, no network (see below)
 docker compose up -d --build     # build the images locally instead of pulling
 
 # minimal console reference (tick / balance / address / watch / withdraw / status)
@@ -235,7 +246,7 @@ QG_HOT_SEED=<seed> dotnet run -- withdraw <toIdentity> <amount>
 
 ### Tests
 
-`tests/Qubic.Gateway.Tests` (xUnit, 125 tests, no network) covers the money-path
+`tests/Qubic.Gateway.Tests` (xUnit, 148 tests, no network) covers the money-path
 logic with in-memory fakes: multi-source agreement / 2-of-3 quorum /
 disagreement, tx verification and the "definitively missed" rule, auto/manual
 tick offset and the hard floor of 3, config validation, withdrawal

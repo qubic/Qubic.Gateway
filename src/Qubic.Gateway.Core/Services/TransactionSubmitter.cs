@@ -273,6 +273,13 @@ public sealed class TransactionSubmitter
     /// <summary>Poll until the tx reaches a terminal state or is a verified miss.</summary>
     private async Task<TxState> TrackToOutcomeAsync(string hash, uint target, int attempt, Action<SubmitProgress> report, CancellationToken ct)
     {
+        // Bound the otherwise-unbounded poll loop. Normally one of the three verdicts below ends
+        // it within seconds-to-minutes; the pathological case is a source stuck serving ambiguous
+        // status so NEITHER a confirm NOR a provable miss ever forms, which would poll forever. We
+        // must not GUESS an outcome (a wrong miss resends → double-pay), so after this window we
+        // surface an indeterminate result and the caller leaves the withdrawal Pending to reconcile
+        // on the next start. 0/negative disables the cap. See SEC-016.
+        var deadline = _cfg.TrackMaxDuration > TimeSpan.Zero ? DateTime.UtcNow + _cfg.TrackMaxDuration : (DateTime?)null;
         while (true)
         {
             await Task.Delay(_cfg.TrackPollInterval, ct).ConfigureAwait(false);
@@ -283,6 +290,13 @@ public sealed class TransactionSubmitter
 
             if (await _verifier.IsDefinitivelyMissedAsync(hash, target, ct).ConfigureAwait(false))
                 return TxState.Expired;
+
+            if (deadline is { } d && DateTime.UtcNow > d)
+            {
+                _log.LogError("Tx tracking INDETERMINATE after {Window}: neither confirmed nor a provable miss (sources ambiguous). hash={Hash} tick={Target} — leaving Pending for reconciliation",
+                    _cfg.TrackMaxDuration, hash, target);
+                throw new TrackingIndeterminateException(hash, target);
+            }
 
             report(new SubmitProgress("pending", hash, target, attempt,
                 $"{verdict.Agreeing}/{verdict.LiveSources} sources, awaiting tick {target}"));

@@ -34,6 +34,12 @@ public static class SignAuthorizationPolicy
     {
         if (amount <= 0) return SignAuthorization.Deny("amount must be positive");
 
+        // Hard absurd-amount ceiling (independent of the operator's optional per-signature cap):
+        // nothing legitimate exceeds the Qubic supply, so reject e.g. long.MaxValue before signing —
+        // an integration bug or a misused key cannot produce a nonsensical transfer. See SEC-017.
+        if (amount > InputLimits.MaxAmount)
+            return SignAuthorization.Deny($"amount {amount} exceeds the maximum allowed ({InputLimits.MaxAmount})");
+
         // A sweep (deposit role) only ever consolidates a user's deposit address INTO the hot
         // wallet. Refuse any other destination, so a compromised signer key cannot sweep user
         // deposits anywhere else.

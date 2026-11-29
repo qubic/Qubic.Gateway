@@ -27,9 +27,15 @@ public sealed class EngineRunner : IHostedService
         _log.LogInformation("Engine started; settlement events persisted to the durable outbox for webhook delivery");
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
+        // Cancelling the engine token leaves any in-flight withdrawal Pending (it is reconciled on
+        // the next start) — never finalized as Failed (SEC-016). But a withdrawal that reached a
+        // real terminal outcome at the moment of shutdown still has to COMMIT that resolution (on
+        // CancellationToken.None). Give those finalizers a brief, bounded window to land before the
+        // process exits, so a just-settled withdrawal isn't left looking unresolved until restart.
         _cts.Cancel();
-        return Task.CompletedTask;
+        try { await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false); }
+        catch (OperationCanceledException) { /* host hit its own stop deadline — nothing more to do */ }
     }
 }

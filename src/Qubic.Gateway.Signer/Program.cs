@@ -45,7 +45,11 @@ var builder = new TransactionBuilder();
 var hotIdentity = QubicIdentity.FromSeed(hotSeed);
 var addrMgr = string.IsNullOrWhiteSpace(master) ? null : new DepositAddressManager(master!);
 
-var app = WebApplication.CreateBuilder(args).Build();
+var signerBuilder = WebApplication.CreateBuilder(args);
+// Cap request bodies: every signer payload is tiny (role/userId/destination/amount/tick), so a
+// small limit rejects an oversized userId before it is K12-hashed and allocated (SEC-007/017).
+signerBuilder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = 32 * 1024);
+var app = signerBuilder.Build();
 
 // Shared-secret guard (in addition to running on a private network). /healthz is the only
 // open endpoint (container healthcheck; it reveals nothing — just {status:ok}); every other
@@ -53,7 +57,8 @@ var app = WebApplication.CreateBuilder(args).Build();
 app.Use(async (ctx, next) =>
 {
     if (ctx.Request.Path.StartsWithSegments("/healthz")) { await next(); return; }
-    if (ctx.Request.Headers["X-Signer-Key"] != apiKey)
+    // Constant-time compare so the key cannot be recovered by timing a wrong guess (SEC-015).
+    if (!SecretComparer.Equals(ctx.Request.Headers["X-Signer-Key"].ToString(), apiKey))
     {
         app.Logger.LogWarning("Signer: unauthorized {Method} {Path} from {IP}",
             ctx.Request.Method, ctx.Request.Path, ctx.Connection.RemoteIpAddress);
@@ -68,6 +73,7 @@ app.MapGet("/identity/hot", () => Results.Ok(new { identity = hotIdentity.Identi
 
 app.MapGet("/identity/deposit/{userId}", (string userId, HttpContext ctx) =>
 {
+    if (InputLimits.ValidateUserId(userId) is { } err) return Results.BadRequest(new { error = err });
     app.Logger.LogInformation("Signer: derive deposit identity user={User} caller={IP}", userId, ctx.Connection.RemoteIpAddress);
     return addrMgr is null
         ? Results.Problem("no master secret configured", statusCode: 503)
@@ -82,8 +88,8 @@ app.MapPost("/sign", (SignReq req, HttpContext ctx) =>
     else if (req.Role == "deposit")
     {
         if (addrMgr is null) return Results.Problem("no master secret configured", statusCode: 503);
-        if (string.IsNullOrWhiteSpace(req.UserId)) return Results.BadRequest(new { error = "userId required for deposit role" });
-        var a = addrMgr.Derive(req.UserId);
+        if (InputLimits.ValidateUserId(req.UserId) is { } uErr) return Results.BadRequest(new { error = uErr });
+        var a = addrMgr.Derive(req.UserId!);
         role = SignRole.Deposit; seed = a.Seed; source = a.Identity;
     }
     else return Results.BadRequest(new { error = "role must be 'hot' or 'deposit'" });

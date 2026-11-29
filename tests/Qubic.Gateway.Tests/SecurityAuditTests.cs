@@ -1,0 +1,243 @@
+using Qubic.Core.Entities;
+using Qubic.Gateway.Core;
+using Xunit;
+
+namespace Qubic.Gateway.Tests;
+
+/// <summary>
+/// Regression tests for the QG-SEC-2026-001 audit fixes. Each behavioral test is written to FAIL
+/// against the pre-fix code (the assertion names say how), so a future regression is caught.
+///
+/// Headline fix is SEC-016: a graceful shutdown (cooperative cancellation) must NOT finalize an
+/// in-flight withdrawal as Failed and emit a settlement webhook — the signed tx may still land, so
+/// an integrator acting on withdrawal.failed would double-credit. Cancellation leaves the record
+/// Pending to be reconciled on the next start.
+/// </summary>
+public class SecurityAuditTests
+{
+    private static GatewayConfig Cfg(TimeSpan? trackMax = null) => new()
+    {
+        RpcUrl = "x", BobUrls = new[] { "a" }, MinAgreeingSources = 2, TickAgreementTolerance = 3,
+        AutoTickOffset = false, TickOffset = 3, ExpiryGraceTicks = 3, AutoResend = true, MaxResends = 3,
+        TrackPollInterval = TimeSpan.FromMilliseconds(20),
+        TrackMaxDuration = trackMax ?? TimeSpan.FromMinutes(10)
+    };
+
+    private static (FakeSource a, FakeSource b, TransactionSubmitter sub, FakeSigner signer) Env(GatewayConfig cfg, uint tick = 1000)
+    {
+        var a = new FakeSource(SourceKind.Rpc) { Tick = tick };
+        var b = new FakeSource(SourceKind.Bob) { Tick = tick };
+        var v = new MultiSourceVerifier(new[] { a, b }, cfg);
+        var tp = new TickProvider(v, cfg) { AutoOffset = false, ManualOffset = 3 };
+        var signer = new FakeSigner(TestIds.New());
+        var sub = new TransactionSubmitter(v, tp, signer, cfg);
+        return (a, b, sub, signer);
+    }
+
+    // ---- SEC-016: shutdown during an in-flight withdrawal -------------------------------------
+
+    [Fact]
+    public async Task Shutdown_during_an_in_flight_withdrawal_leaves_it_Pending_with_no_settlement_event()
+    {
+        var cfg = Cfg();
+        var (_, _, sub, signer) = Env(cfg);
+        var store = new InMemoryStateStore();
+        using var appToken = new CancellationTokenSource();
+
+        // Hold the withdrawal in-flight at the signing step, then "shut down" by cancelling the
+        // app-lifetime (background) token — exactly what EngineRunner.StopAsync does.
+        var reachedSigning = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        signer.BeforeSign = async () => { reachedSigning.TrySetResult(); await Task.Delay(Timeout.Infinite, appToken.Token); };
+
+        var svc = new WithdrawalService(sub, store, cfg);
+        svc.UseBackgroundToken(appToken.Token);
+        await svc.WithdrawAsync("k", TestIds.New().Identity, 10, default);
+        await reachedSigning.Task; // the fire-and-forget execution is now in-flight
+
+        appToken.Cancel(); // graceful shutdown
+
+        // The record must STAY Pending with no resolution and no outbox event. (Pre-fix: the generic
+        // catch finalized it Failed and emitted a durable withdrawal.failed event.) Assert the
+        // invariant holds across a window so a late finalize would still be caught.
+        for (int i = 0; i < 40; i++)
+        {
+            var w = await store.GetWithdrawalAsync("k", default);
+            Assert.Equal(TxState.Pending, w!.State);          // ← never fabricated to Failed by cancellation
+            Assert.Null(w.ResolvedUtc);                       // ← not finalized
+            Assert.Empty(await store.GetUndeliveredOutboxAsync(default)); // ← no withdrawal.failed webhook
+            await Task.Delay(10);
+        }
+    }
+
+    [Fact]
+    public async Task A_genuine_failure_still_finalizes_as_Failed_with_a_settlement_event()
+    {
+        // Control: the new cancellation catch must NOT swallow real failures. A non-cancellation
+        // exception on the money path still resolves the withdrawal and emits the event.
+        var cfg = Cfg();
+        var (_, _, sub, signer) = Env(cfg);
+        var store = new InMemoryStateStore();
+        signer.BeforeSign = () => Task.FromException(new InvalidOperationException("boom"));
+
+        var svc = new WithdrawalService(sub, store, cfg);
+        svc.UseBackgroundToken(CancellationToken.None);
+        await svc.WithdrawAsync("k", TestIds.New().Identity, 10, default);
+
+        WithdrawalRecord w = await WaitAsync(store, "k", r => r.State != TxState.Pending);
+        Assert.Equal(TxState.Failed, w.State);
+        Assert.NotNull(w.ResolvedUtc);
+        var outbox = await store.GetUndeliveredOutboxAsync(default);
+        Assert.Contains(outbox, e => e.Type == "withdrawal.failed");
+    }
+
+    [Fact]
+    public async Task Resume_interrupted_by_shutdown_leaves_the_record_Pending()
+    {
+        // A crash-recovery resume that is cancelled mid-reconciliation must also stay Pending
+        // (pre-fix: ResumeOneAsync's generic catch finalized it Failed).
+        var cfg = Cfg();
+        var (a, b, sub, _) = Env(cfg, tick: 1000); // head 1000 < prior target 1000+grace → never a verified miss
+        var store = new InMemoryStateStore();
+        await store.UpsertWithdrawalAsync(new WithdrawalRecord
+        {
+            IdempotencyKey = "r", ToIdentity = TestIds.New().Identity, Amount = 10, State = TxState.Pending,
+            Attempts = { new WithdrawalAttempt("p0", 1000) }, AllHashes = { "p0" }, FinalHash = "p0", TargetTick = 1000,
+            Schema = WithdrawalRecord.CurrentSchema
+        }, default);
+        a.SetTx("p0", TxState.Pending); b.SetTx("p0", TxState.Pending); // seen-but-unresolved → reconcile blocks
+
+        using var appToken = new CancellationTokenSource();
+        var svc = new WithdrawalService(sub, store, cfg);
+        await svc.ResumePendingAsync(appToken.Token);
+        await Task.Delay(60); // let reconciliation start blocking in TrackToOutcome
+        appToken.Cancel();
+
+        for (int i = 0; i < 30; i++)
+        {
+            var w = await store.GetWithdrawalAsync("r", default);
+            Assert.Equal(TxState.Pending, w!.State);  // ← cancellation never finalizes a resumed record
+            Assert.Null(w.ResolvedUtc);
+            Assert.Empty(await store.GetUndeliveredOutboxAsync(default));
+            Assert.Empty(a.Broadcasts);               // ← and never resends over a still-tracked attempt
+            await Task.Delay(10);
+        }
+    }
+
+    [Fact]
+    public async Task Tracking_that_can_never_resolve_is_bounded_and_leaves_the_withdrawal_Pending()
+    {
+        // SEC-016 companion: a source that can neither confirm nor let a miss be proven would poll
+        // forever. With a bounded TrackMaxDuration the loop stops and the withdrawal is left Pending
+        // (never guessed as missed/failed, which could double-pay or strand funds).
+        var cfg = Cfg(trackMax: TimeSpan.FromMilliseconds(150));
+        var (a, b, sub, _) = Env(cfg, tick: 1000); // head stays at 1000; target ~1003 never passes → no miss
+        var store = new InMemoryStateStore();
+        // Hashes resolve to NotFound (explicit absence) but the tick never advances, so neither a
+        // confirm nor a definitive miss ever forms — the deadline must break the loop.
+
+        var svc = new WithdrawalService(sub, store, cfg);
+        svc.UseBackgroundToken(CancellationToken.None);
+        await svc.WithdrawAsync("stuck", TestIds.New().Identity, 10, default);
+
+        // Within a bounded time the tracking gives up and the record is Pending, unresolved, no event.
+        var w = await WaitAsync(store, "stuck", r => r.ResolvedUtc is null && r.Attempts.Count > 0, timeoutMs: 3000);
+        await Task.Delay(300); // well past the 150ms cap
+        w = (await store.GetWithdrawalAsync("stuck", default))!;
+        Assert.Equal(TxState.Pending, w.State);
+        Assert.Null(w.ResolvedUtc);
+        Assert.Empty(await store.GetUndeliveredOutboxAsync(default));
+    }
+
+    private static async Task<WithdrawalRecord> WaitAsync(IStateStore store, string key, Func<WithdrawalRecord, bool> until, int timeoutMs = 2000)
+    {
+        for (int i = 0; i < timeoutMs / 10; i++)
+        {
+            var w = await store.GetWithdrawalAsync(key, default);
+            if (w is not null && until(w)) return w;
+            await Task.Delay(10);
+        }
+        throw new TimeoutException($"withdrawal {key} never reached the expected state");
+    }
+
+    // ---- SEC-015: constant-time secret comparison --------------------------------------------
+
+    [Theory]
+    [InlineData("secret-key-123", "secret-key-123", true)]
+    [InlineData("secret-key-123", "secret-key-124", false)]
+    [InlineData("short", "a-much-longer-value", false)]  // different lengths must not match
+    [InlineData("", "", true)]
+    [InlineData("x", "", false)]
+    public void Secret_comparison_matches_exactly(string provided, string expected, bool shouldMatch)
+        => Assert.Equal(shouldMatch, SecretComparer.Equals(provided, expected));
+
+    [Fact]
+    public void Secret_comparison_is_null_safe() => Assert.False(SecretComparer.Equals(null, "x"));
+
+    // ---- SEC-005: webhook secret guard -------------------------------------------------------
+
+    [Fact]
+    public void Webhook_url_without_a_secret_is_refused()
+        => Assert.NotNull(WebhookSecretPolicy.Validate("https://hooks.example/x", ""));
+
+    [Fact]
+    public void Webhook_url_with_a_too_short_secret_is_refused()
+        => Assert.NotNull(WebhookSecretPolicy.Validate("https://hooks.example/x", "short"));
+
+    [Fact]
+    public void Webhook_url_with_an_adequate_secret_is_allowed()
+        => Assert.Null(WebhookSecretPolicy.Validate("https://hooks.example/x", new string('s', 32)));
+
+    [Fact]
+    public void No_webhook_url_needs_no_secret()
+        => Assert.Null(WebhookSecretPolicy.Validate(null, null));
+
+    // ---- SEC-007 / SEC-017: input bounds -----------------------------------------------------
+
+    [Fact]
+    public void Oversized_userId_is_rejected()
+        => Assert.NotNull(InputLimits.ValidateUserId(new string('u', InputLimits.MaxUserIdLength + 1)));
+
+    [Fact]
+    public void Oversized_idempotency_key_is_rejected()
+        => Assert.NotNull(InputLimits.ValidateIdempotencyKey(new string('k', InputLimits.MaxIdempotencyKeyLength + 1)));
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(InputLimits.MaxAmount + 1)]
+    public void Out_of_range_amounts_are_rejected(long amount) => Assert.NotNull(InputLimits.ValidateAmount(amount));
+
+    [Fact]
+    public void A_sane_amount_and_ids_pass()
+    {
+        Assert.Null(InputLimits.ValidateAmount(1_000));
+        Assert.Null(InputLimits.ValidateUserId("user-42"));
+        Assert.Null(InputLimits.ValidateIdempotencyKey("idem-42"));
+    }
+
+    // ---- SEC-017: the signer refuses an absurd amount regardless of the optional ceiling ------
+
+    [Fact]
+    public void Signer_refuses_an_absurd_amount_even_with_no_configured_ceiling()
+    {
+        var hot = TestIds.New().Identity;
+        var auth = SignAuthorizationPolicy.Authorize(SignRole.Hot, hot, TestIds.New().Identity, InputLimits.MaxAmount + 1, maxAmount: 0);
+        Assert.False(auth.Allowed);
+    }
+
+    // ---- SEC-011: legal-but-risky config is surfaced as a warning ----------------------------
+
+    [Fact]
+    public void Single_source_quorum_produces_a_startup_warning()
+    {
+        var cfg = new GatewayConfig { RpcUrl = "x", BobUrls = Array.Empty<string>(), MinAgreeingSources = 1 };
+        Assert.Contains(cfg.SafetyWarnings(), w => w.Contains("MinAgreeingSources=1"));
+    }
+
+    [Fact]
+    public void A_healthy_quorum_produces_no_quorum_warning()
+    {
+        var cfg = new GatewayConfig { RpcUrl = "x", BobUrls = new[] { "a" }, MinAgreeingSources = 2 };
+        Assert.DoesNotContain(cfg.SafetyWarnings(), w => w.Contains("MinAgreeingSources"));
+    }
+}

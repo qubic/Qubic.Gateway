@@ -33,7 +33,7 @@ Minimum configuration:
 | `QG_HOT_SEED` | hot-wallet seed (or wire an external/HSM signer — see Security) |
 | `QG_MASTER_SECRET` | derives every user's deposit address; **back this up** |
 | `QG_API_KEY` | required on `X-API-Key` for all `/v1/*` calls |
-| `QG_WEBHOOK_URL` / `QG_WEBHOOK_SECRET` | where credited-deposit / settled-withdrawal events are POSTed, and the HMAC key |
+| `QG_WEBHOOK_URL` / `QG_WEBHOOK_SECRET` | where credited-deposit / settled-withdrawal events are POSTed, and the HMAC key (the secret is required, ≥16 bytes, whenever a URL is set — the gateway refuses to start otherwise) |
 | `QG_RPC_URL` / `QG_BOB_URL` | verification sources (defaults: RPC + the two public Bobs, 2-of-3) |
 
 The gateway's entire durable state is a small SQLite file on the `/data` volume

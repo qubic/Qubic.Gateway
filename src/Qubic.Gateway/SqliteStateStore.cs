@@ -34,7 +34,12 @@ public sealed class SqliteStateStore : IStateStore, IDisposable
         // could sign a SECOND payment. FULL fsyncs the WAL at each commit so a recorded
         // attempt is durable before we broadcast. (This store is not on the hot path;
         // the extra fsync is a non-issue for the gateway's modest write rate.)
-        Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
+        // busy_timeout: WAL serializes writers, but with no busy timeout a second connection
+        // hitting a held write lock fails immediately with SQLITE_BUSY. Wait briefly instead so a
+        // transient overlap (e.g. a backup/repair tool, or a restart window) retries rather than
+        // erroring. This is NOT a multi-instance guard — two gateways on one DB is unsupported and
+        // documented as such (SEC-021); it just makes incidental contention non-fatal.
+        Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
         Exec("""
             CREATE TABLE IF NOT EXISTS watches (identity TEXT PRIMARY KEY, user_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS cursors (identity TEXT PRIMARY KEY, tick INTEGER NOT NULL);
