@@ -72,7 +72,7 @@ variant (gateway holds no secrets, a separate signer does) ships as
 
 | Tag | What |
 |---|---|
-| `qubiccore/gateway:latest` | current build (no versioned release published yet) |
+| `qubiccore/gateway:latest` · `:0.0.1` | current release (`0.0.1`) |
 | `qubiccore/gateway-websim` | web simulator (demo dashboard) |
 | `qubiccore/gateway-signer` | remote signer for seedless mode |
 
@@ -95,6 +95,3 @@ filesystem with state on the `/data` volume, all Linux capabilities dropped,
 a TLS proxy.
 
 **Source, full docs & integration guide:** https://github.com/qubic/Qubic.Gateway
-<!-- TODO: confirm the public repo URL before publishing -->
-
-**License:** <!-- TODO: fill in before publishing -->

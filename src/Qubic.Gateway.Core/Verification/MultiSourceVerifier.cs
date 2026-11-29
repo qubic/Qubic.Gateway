@@ -102,6 +102,16 @@ public sealed class MultiSourceVerifier
     public async Task<bool> IsDefinitivelyMissedAsync(string txHash, uint targetTick, CancellationToken ct)
     {
         var tick = await GetTickAsync(ct).ConfigureAwait(false);
+        return await IsDefinitivelyMissedAsync(txHash, targetTick, tick, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Overload taking an already-read tick consensus, so a caller that just fetched the head (e.g.
+    /// the track loop, which also needs it for progression timing) does not read it twice. Ticks
+    /// are monotonic, so using a head read moments earlier is only ever more conservative here.
+    /// </summary>
+    public async Task<bool> IsDefinitivelyMissedAsync(string txHash, uint targetTick, TickConsensus tick, CancellationToken ct)
+    {
         if (!tick.InAgreement) return false;                          // can't be sure while sources disagree
         // An agreeing cluster of >= MinAgreeingSources sources has all reached a
         // head safely past the target tick (SafeHead is that cluster's MIN). Those

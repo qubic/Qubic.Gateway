@@ -2,6 +2,9 @@
 # ---- build stage ----
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
+# root Directory.Build.props carries the release version — it must be present so the
+# in-container build stamps the assemblies (MSBuild walks up from the project dir to /src).
+COPY Directory.Build.props .
 # restore first (layer cache) — only the two csproj the gateway needs
 COPY ["src/Qubic.Gateway.Core/Qubic.Gateway.Core.csproj", "src/Qubic.Gateway.Core/"]
 COPY ["src/Qubic.Gateway/Qubic.Gateway.csproj", "src/Qubic.Gateway/"]
@@ -15,7 +18,7 @@ RUN mkdir -p /data-empty
 # ---- runtime stage ----
 # chiseled: minimal footprint, NO shell/package manager, runs as non-root 'app'.
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime
-ARG VERSION=0.1.0
+ARG VERSION=0.0.2
 LABEL org.opencontainers.image.title="Qubic.Gateway" \
       org.opencontainers.image.description="Programmatic deposits & withdrawals for Qubic — a self-hostable, multi-source-verified hot-wallet gateway. No on-chain code to write." \
       org.opencontainers.image.version="${VERSION}" \

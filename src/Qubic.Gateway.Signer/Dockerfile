@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
+# root Directory.Build.props carries the release version (see the gateway Dockerfile).
+COPY Directory.Build.props .
 COPY ["src/Qubic.Gateway.Core/Qubic.Gateway.Core.csproj", "src/Qubic.Gateway.Core/"]
 COPY ["src/Qubic.Gateway.Signer/Qubic.Gateway.Signer.csproj", "src/Qubic.Gateway.Signer/"]
 RUN dotnet restore "src/Qubic.Gateway.Signer/Qubic.Gateway.Signer.csproj"
@@ -8,7 +10,7 @@ COPY src/ src/
 RUN dotnet publish "src/Qubic.Gateway.Signer/Qubic.Gateway.Signer.csproj" -c Release -o /app /p:UseAppHost=true
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime
-ARG VERSION=0.1.0
+ARG VERSION=0.0.2
 LABEL org.opencontainers.image.title="Qubic.Gateway Signer" \
       org.opencontainers.image.description="Isolated remote signer for seedless Qubic.Gateway — holds the hot seed and deposit master secret and only signs; never broadcasts." \
       org.opencontainers.image.version="${VERSION}" \

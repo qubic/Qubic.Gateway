@@ -44,9 +44,25 @@ public sealed class WithdrawalService
     /// </summary>
     public async Task<WithdrawalRecord> WithdrawAsync(string idempotencyKey, string toIdentity, long amount, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(idempotencyKey)) throw new ArgumentException("idempotencyKey required.");
-        if (amount <= 0) throw new ArgumentException("amount must be positive.");
+        if (InputLimits.ValidateIdempotencyKey(idempotencyKey) is { } kErr) throw new ArgumentException(kErr);
+        if (InputLimits.ValidateAmount(amount) is { } aErr) throw new ArgumentException(aErr);
         if (!QubicIdentity.TryParse(toIdentity, out var dest)) throw new ArgumentException("Invalid destination identity.");
+
+        // Optional fail-fast underfunding guard (QG_REJECT_UNDERFUNDED). Only for GENUINELY NEW
+        // requests (a replay of an existing key must return that record, not be re-judged on a
+        // balance that may since have moved), and only when the balance could actually be
+        // quorum-verified — an unverifiable balance never blocks, so a source hiccup can't take
+        // withdrawals offline. The on-chain moneyFlew=false outcome remains the real backstop.
+        if (_cfg.RejectUnderfundedWithdrawals &&
+            await _store.GetWithdrawalAsync(idempotencyKey, ct).ConfigureAwait(false) is null)
+        {
+            var bal = await _submitter.VerifyHotBalanceAsync(ct).ConfigureAwait(false);
+            if (bal.Accepted && bal.Amount < amount)
+            {
+                _log.LogWarning("Withdrawal REJECTED (underfunded) key={Key} requested={Amount} hotBalance={Balance}", idempotencyKey, amount, bal.Amount);
+                throw new InsufficientBalanceException(bal.Amount, amount);
+            }
+        }
 
         var record = new WithdrawalRecord
         {
@@ -165,7 +181,7 @@ public sealed class WithdrawalService
                 if (reconciled is not null)
                 {
                     ApplyResult(record, reconciled);
-                    await FinalizeAsync(record, ct).ConfigureAwait(false);
+                    await FinalizeAsync(record).ConfigureAwait(false);
                     return; // already terminal (confirmed/failed) — no replacement
                 }
 
@@ -179,19 +195,27 @@ public sealed class WithdrawalService
                         record.IdempotencyKey, priorAttempts, _cfg.MaxResends, _cfg.AutoResend);
                     record.State = TxState.Expired;
                     record.Error = $"Transaction missed its target tick and was not resent (attempts={priorAttempts}, maxResends={_cfg.MaxResends}, autoResend={_cfg.AutoResend}).";
-                    await FinalizeAsync(record, ct).ConfigureAwait(false);
+                    await FinalizeAsync(record).ConfigureAwait(false);
                     return;
                 }
             }
             // Verified miss within budget (or nothing ever broadcast) → safe to send.
             await ExecuteAsync(record, dest, ct, startAttempt: priorAttempts).ConfigureAwait(false);
         }
+        catch (Exception ex) when (IsNotAnOutcome(ex, ct))
+        {
+            // Shutdown, or an indeterminate tracking stop — NOT an outcome. Leave the record
+            // Pending with its attempt evidence; the next start reconciles it. No settlement event.
+            _log.LogWarning("Withdrawal RESUME interrupted before an outcome key={Key} dest={Dest} amount={Amount} — staying Pending for the next resume ({Reason})",
+                record.IdempotencyKey, record.ToIdentity, record.Amount,
+                ex is TrackingIndeterminateException ? "tracking window elapsed" : "shutdown");
+        }
         catch (Exception ex)
         {
             record.State = TxState.Failed;
             record.Error = ex.Message;
             _log.LogError(ex, "Withdrawal RESUME errored key={Key} dest={Dest} amount={Amount}", record.IdempotencyKey, record.ToIdentity, record.Amount);
-            await FinalizeAsync(record, ct).ConfigureAwait(false);
+            await FinalizeAsync(record).ConfigureAwait(false);
         }
         finally
         {
@@ -199,6 +223,14 @@ public sealed class WithdrawalService
             tickReservation?.Dispose();
         }
     }
+
+    // Cancellation (shutdown) and an indeterminate tracking stop are NOT withdrawal outcomes:
+    // the signed transaction may still land. The record must stay Pending — with its pre-broadcast
+    // attempt evidence — so the next start reconciles it against chain truth. Finalizing here would
+    // fabricate a terminal state (and a settlement webhook) for a payment that may yet confirm,
+    // which an integrator acting on the event double-credits. See SEC-016.
+    private static bool IsNotAnOutcome(Exception ex, CancellationToken ct) =>
+        (ex is OperationCanceledException && ct.IsCancellationRequested) || ex is TrackingIndeterminateException;
 
     private Action<SubmitProgress> MakeProgress(WithdrawalRecord record, CancellationToken ct) => p =>
     {
@@ -236,16 +268,24 @@ public sealed class WithdrawalService
             var result = await _submitter.SendAndConfirmAsync(dest, record.Amount, MakeProgress(record, ct), ct, OnAttemptPrepared, startAttempt).ConfigureAwait(false);
             ApplyResult(record, result);
         }
+        catch (Exception ex) when (IsNotAnOutcome(ex, ct))
+        {
+            // Shutdown/cancellation or an indeterminate tracking stop is NOT a terminal outcome.
+            // The tx may already be broadcast and still land; leave the record Pending (its
+            // attempts are persisted) so the next start reconciles it against chain truth, and
+            // emit NO settlement event. Finalizing as Failed here is the SEC-016 double-credit bug.
+            _log.LogWarning("Withdrawal INTERRUPTED before an outcome key={Key} dest={Dest} amount={Amount} — staying Pending for resume reconcile ({Reason})",
+                record.IdempotencyKey, record.ToIdentity, record.Amount,
+                ex is TrackingIndeterminateException ? "tracking window elapsed" : "shutdown");
+            return; // no FinalizeAsync — cancellation is not an outcome
+        }
         catch (Exception ex)
         {
             record.State = TxState.Failed;
             record.Error = ex.Message;
             _log.LogError(ex, "Withdrawal ERRORED key={Key} dest={Dest} amount={Amount}", record.IdempotencyKey, record.ToIdentity, record.Amount);
         }
-        finally
-        {
-            await FinalizeAsync(record, ct).ConfigureAwait(false);
-        }
+        await FinalizeAsync(record).ConfigureAwait(false);
     }
 
     private static void ApplyResult(WithdrawalRecord record, SubmitResult result)
@@ -260,14 +300,18 @@ public sealed class WithdrawalService
             record.Error = $"Transaction missed its target tick after {record.Resends} resend(s).";
     }
 
-    private async Task FinalizeAsync(WithdrawalRecord record, CancellationToken ct)
+    private async Task FinalizeAsync(WithdrawalRecord record)
     {
         record.ResolvedUtc = DateTime.UtcNow;
         // Persist the resolution AND its settlement event in ONE store transaction,
         // so a crash (or a failed enqueue) can never leave a resolved withdrawal
         // with no durable event for the webhook pump to deliver.
+        // ALWAYS commit on CancellationToken.None: a terminal outcome that has already
+        // been computed must become durable even when the app-lifetime token is already
+        // cancelled (shutdown) — otherwise the commit would be skipped mid-write and a
+        // settled withdrawal would look unresolved on restart (SEC-016).
         var evt = BuildSettlementEvent(record);
-        await _store.CommitWithdrawalResolutionAsync(record, evt, ct).ConfigureAwait(false);
+        await _store.CommitWithdrawalResolutionAsync(record, evt, CancellationToken.None).ConfigureAwait(false);
         var level = record.State == TxState.Confirmed ? LogLevel.Information : LogLevel.Warning;
         _log.Log(level, "Withdrawal RESOLVED key={Key} state={State} tx={Hash} resends={Resends} dest={Dest} amount={Amount}",
             record.IdempotencyKey, record.State, record.FinalHash, record.Resends, record.ToIdentity, record.Amount);

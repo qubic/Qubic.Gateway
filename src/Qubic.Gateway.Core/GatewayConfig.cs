@@ -80,6 +80,16 @@ public sealed class GatewayConfig
     /// <summary>Max tick spread allowed between sources for them to count as "agreeing" on head.</summary>
     public uint TickAgreementTolerance { get; init; } = 3;
 
+    /// <summary>
+    /// Optional fail-fast guard: when true, a NEW withdrawal whose amount exceeds the hot wallet's
+    /// quorum-verified balance is rejected up front (HTTP 422) instead of being broadcast as a tx
+    /// that the chain would include with <c>moneyFlew=false</c> and report as failed. Advisory only
+    /// — an unverifiable balance never blocks, and concurrent drains can still make a passing check
+    /// fail on-chain, so chain truth stays authoritative. Default OFF (saves a balance read per
+    /// withdrawal); enable with QG_REJECT_UNDERFUNDED=true.
+    /// </summary>
+    public bool RejectUnderfundedWithdrawals { get; init; } = false;
+
     // --- Resend ----------------------------------------------------------
     public bool AutoResend { get; init; } = true;
     /// <summary>Max resends on a missed tick before giving up. Higher = more fault-tolerant under load (each resend targets a fresh tick; resending is safe because ticks are final).</summary>
@@ -128,6 +138,16 @@ public sealed class GatewayConfig
     public TimeSpan TickPollInterval { get; init; } = TimeSpan.FromSeconds(1);
     public TimeSpan DepositPollInterval { get; init; } = TimeSpan.FromSeconds(3);
     public TimeSpan TrackPollInterval { get; init; } = TimeSpan.FromSeconds(1);
+    /// <summary>
+    /// Upper bound on the time a single transaction is polled for a definitive outcome — measured
+    /// ONLY over wall-clock during which the agreed head ADVANCED in ticks. A halt or an epoch
+    /// transition (chain stopped, or sources disagreeing) does not count toward it, so the gateway
+    /// waits out a pause instead of giving up. It trips only when the chain keeps ticking yet a
+    /// source stays ambiguous so no verdict can ever form, in which case tracking stops and the
+    /// withdrawal is left Pending to reconcile on restart rather than polling forever. Generous by
+    /// default; 0 disables the cap. See SEC-016.
+    /// </summary>
+    public TimeSpan TrackMaxDuration { get; init; } = TimeSpan.FromMinutes(10);
 
     public void Validate()
     {
@@ -139,5 +159,26 @@ public sealed class GatewayConfig
         var sources = 1 + BobUrls.Count;
         if (MinAgreeingSources > sources)
             throw new ArgumentException($"MinAgreeingSources ({MinAgreeingSources}) exceeds configured sources ({sources}). Add a Bob URL or lower the policy.");
+    }
+
+    /// <summary>
+    /// Non-fatal configuration smells that weaken fund-safety or reliability without being invalid.
+    /// These pass <see cref="Validate"/> (they are legal) but deserve a loud operator warning at
+    /// startup — e.g. a single-source quorum silently reverts to single-RPC trust, the exact failure
+    /// mode multi-source verification exists to prevent. Returned as human-readable lines to log.
+    /// </summary>
+    public IReadOnlyList<string> SafetyWarnings()
+    {
+        var warnings = new List<string>();
+        if (MinAgreeingSources == 1)
+            warnings.Add("MinAgreeingSources=1: credits and settlements will trust a SINGLE source — the multi-source " +
+                         "verification that guards against a lying or faulty node is effectively DISABLED. Use >= 2 in production.");
+        if (!AutoTickOffset && TickOffset <= MinSafeOffset)
+            warnings.Add($"TickOffset={TickOffset} is at the hard floor ({MinSafeOffset}): a new tx gets minimal lead, so under " +
+                         "load transfers may churn through resends (safe, but slow). Consider a larger fixed offset or auto offset.");
+        if (AutoTickOffset && AutoTargetLeadSeconds < 5)
+            warnings.Add($"AutoTargetLeadSeconds={AutoTargetLeadSeconds} is low: transfers may miss their target tick and resend " +
+                         "under load. Consider >= 5s.");
+        return warnings;
     }
 }

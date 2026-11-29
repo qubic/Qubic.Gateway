@@ -1,6 +1,9 @@
 # Seedless deployment: the gateway holds NO secrets. A separate signer service
-# holds the hot seed + deposit master secret and is reachable only on the
-# internal network (no host port). Run with:
+# holds the hot seed + deposit master secret. The signer sits on an `internal: true`
+# network — it has NO route off the host and no outbound access at all; only the
+# gateway, which is dual-homed, can reach it. ("No host port" alone is NOT isolation:
+# any other container sharing a normal network reaches it — hence the internal net.)
+# Run with:
 #   docker compose -f docker-compose.seedless.yml up -d --build
 services:
   signer:
@@ -12,10 +15,13 @@ services:
     environment:
       QG_HOT_SEED: ${QG_HOT_SEED:?QG_HOT_SEED is required for the signer}
       QG_MASTER_SECRET: ${QG_MASTER_SECRET:-}
-      # Required: the signer holds the seeds and refuses to start unauthenticated.
+      # Required: the signer holds the seeds and refuses to start unauthenticated
+      # (there is no QG_ALLOW_NO_AUTH for the signer — the seed-holder is never open).
       QG_SIGNER_KEY: ${QG_SIGNER_KEY:?QG_SIGNER_KEY is required — the signer will not sign without it}
+      # Optional per-signature amount ceiling (QU). Unset/0 = no ceiling.
+      QG_SIGN_MAX_AMOUNT: ${QG_SIGN_MAX_AMOUNT:-}
       ASPNETCORE_URLS: http://0.0.0.0:8080
-    # no `ports:` — only the gateway reaches it, over the internal compose network
+    networks: [signer-net]   # internal-only; no host port, no outbound
     tmpfs: [/tmp]
     read_only: true
     cap_drop: [ALL]
@@ -48,8 +54,17 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    # Dual-homed: `signer-net` (internal) to reach the signer, `frontend` for the host
+    # port + outbound to RPC/Bob/core peers. The signer is NOT on `frontend`.
+    networks: [signer-net, frontend]
     depends_on:
       signer: { condition: service_started }
+
+networks:
+  signer-net:
+    internal: true   # no gateway off the host; the signer can neither be reached nor reach out
+  frontend:
+    driver: bridge
 
 volumes:
   gwdata:

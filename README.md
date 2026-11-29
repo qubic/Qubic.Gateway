@@ -57,9 +57,9 @@ does) use `docker-compose.seedless.yml` — see [Seedless mode](#seedless-mode).
 
 | Tag | What |
 |---|---|
-| `qubiccore/gateway:latest` | current build (no versioned release has been published yet) |
-| `qubiccore/gateway-websim:latest` | the web simulator (demo UI) |
-| `qubiccore/gateway-signer:latest` | the remote signer for [seedless mode](#seedless-mode) |
+| `qubiccore/gateway:latest` · `:0.0.1` | the gateway — current release `0.0.1` |
+| `qubiccore/gateway-websim:latest` · `:0.0.1` | the web simulator (demo UI) |
+| `qubiccore/gateway-signer:latest` · `:0.0.1` | the remote signer for [seedless mode](#seedless-mode) |
 
 ---
 
@@ -75,18 +75,20 @@ does) use `docker-compose.seedless.yml` — see [Seedless mode](#seedless-mode).
 | `QG_API_KEY` | key clients must send as `X-API-Key` on `/v1/*`. Required when a hot wallet is configured — the gateway refuses to start without it unless `QG_ALLOW_NO_AUTH=true` |
 | `QG_ALLOW_NO_AUTH` | `true` to run the fund-moving `/v1` API with no `QG_API_KEY` (dev / trusted-network only) |
 | `QG_WEBHOOK_URL` | where deposit/withdrawal events are POSTed |
-| `QG_WEBHOOK_SECRET` | HMAC-SHA256 key for the `X-Qubic-Signature` on webhooks |
+| `QG_WEBHOOK_SECRET` | HMAC-SHA256 key for the `X-Qubic-Signature` on webhooks (required, ≥16 bytes, when `QG_WEBHOOK_URL` is set) |
 | `QG_AUTO_TICK_OFFSET` | `true` (default): derive the target-tick offset from measured network speed |
 | `QG_AUTO_LEAD_SECONDS` | desired wall-clock lead in seconds when auto is on (default `10`) |
 | `QG_TICK_OFFSET` | fixed offset used when auto is off (hard minimum `3`) |
 | `QG_MAX_RESENDS` | resends on a missed tick before giving up (default `10`; resending is safe — ticks are final) |
+| `QG_REJECT_UNDERFUNDED` | `true` to reject a withdrawal with `422` when the hot wallet's verified balance can't cover it (default `false`; advisory — chain `moneyFlew=false` stays the backstop) |
 | `QG_PEER_DNS` | DNS name whose A records bootstrap direct core peers to broadcast to (default `corenet.qubic.li`; `none` disables) |
 | `QG_PEER_COUNT` | how many core peers to broadcast to (default `3`; `0` disables the peer path) |
 | `QG_PEERS` | explicit core-peer endpoints `host[:port]` (comma-separated); overrides DNS bootstrap |
 | `QG_DEPOSIT_MODE` | `subscription` (Bob WebSocket push), `polling`, or `auto` (default) |
 | `QG_STATE_FILE` | crash-safe state DB (default `/data/gateway.db` in the image) |
 | `QG_LOG_FILE` | also write the audit log to a rolling daily file (console is always on) |
-| `QG_SIGNER_URL` / `QG_SIGNER_KEY` | point at a remote signer instead of holding seeds — see [seedless](#seedless-mode). `QG_SIGNER_KEY` is required in seedless mode (the signer refuses to start without it) |
+| `QG_SIGNER_URL` / `QG_SIGNER_KEY` | point at a remote signer instead of holding seeds — see [seedless](#seedless-mode). `QG_SIGNER_KEY` is mandatory for the signer (no unauthenticated mode for the seed-holder) |
+| `QG_SIGN_MAX_AMOUNT` | optional per-signature amount ceiling the signer enforces (QU); `0`/unset = no ceiling. The signer also hard-restricts deposit-role sweeps to the hot wallet |
 
 See [`.env.example`](.env.example) for the annotated list.
 
@@ -188,6 +190,17 @@ curl in the image); patched SQLite native lib; port bound to loopback (front
 with a TLS proxy). The hot-wallet signer is pluggable (`ISigner`) — swap the
 in-process seed for an HSM/KMS/remote signer so the gateway never holds the seed.
 
+Fail-closed and bounded by design: the API refuses to start without `QG_API_KEY`
+(the signer without `QG_SIGNER_KEY`), and refuses to start with a webhook URL but
+no/short `QG_WEBHOOK_SECRET` (an empty HMAC key is publicly forgeable). Bearer-key
+checks are constant-time. Request bodies, `userId`/idempotency-key lengths and
+transfer amounts are bounded (the signer additionally rejects absurd amounts and
+only signs a deposit sweep to the hot wallet). Outbound HTTP never auto-follows
+redirects, so the signer key / signed webhook body can't be bounced to another
+host. A graceful shutdown mid-withdrawal leaves the record **Pending** for
+restart reconciliation — never a fabricated `Failed` settlement that an integrator
+could act on (which would double-credit).
+
 ---
 
 ## The web simulator
@@ -211,7 +224,7 @@ it. Requires the .NET 10 SDK.
 
 ```bash
 dotnet build -c Release          # build the solution
-dotnet test                      # 118 tests, no network (see below)
+dotnet test                      # 153 tests, no network (see below)
 docker compose up -d --build     # build the images locally instead of pulling
 
 # minimal console reference (tick / balance / address / watch / withdraw / status)
@@ -234,7 +247,7 @@ QG_HOT_SEED=<seed> dotnet run -- withdraw <toIdentity> <amount>
 
 ### Tests
 
-`tests/Qubic.Gateway.Tests` (xUnit, 118 tests, no network) covers the money-path
+`tests/Qubic.Gateway.Tests` (xUnit, 153 tests, no network) covers the money-path
 logic with in-memory fakes: multi-source agreement / 2-of-3 quorum /
 disagreement, tx verification and the "definitively missed" rule, auto/manual
 tick offset and the hard floor of 3, config validation, withdrawal

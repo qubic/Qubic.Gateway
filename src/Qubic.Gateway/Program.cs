@@ -44,7 +44,16 @@ try
 {
     var builder = WebApplication.CreateBuilder(args);
     builder.Host.UseSerilog();
+    // Cap request bodies: all gateway requests are small JSON, so a tight limit rejects an
+    // oversized userId / idempotency key before it is hashed and stored (SEC-007/017).
+    builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = 64 * 1024);
     builder.Services.AddHttpClient();
+    // Do NOT auto-follow redirects on ANY outbound client. A redirecting or compromised endpoint
+    // (a chain source, the webhook receiver, or the signer) could otherwise bounce a request to
+    // another host and .NET would forward custom headers — including X-Signer-Key — or the signed
+    // webhook body to the redirect target. Fail on a 3xx instead of leaking (SEC-020).
+    builder.Services.ConfigureHttpClientDefaults(b =>
+        b.ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false }));
     builder.Services.ConfigureHttpJsonOptions(o =>
         o.SerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
 
@@ -68,6 +77,7 @@ try
         TickOffset = uint.TryParse(S("QG_TICK_OFFSET"), out var to) ? to : 8,
         AutoResend = !string.Equals(S("QG_AUTO_RESEND"), "false", StringComparison.OrdinalIgnoreCase),
         MaxResends = int.TryParse(S("QG_MAX_RESENDS"), out var mr) ? mr : 10,
+        RejectUnderfundedWithdrawals = string.Equals(S("QG_REJECT_UNDERFUNDED"), "true", StringComparison.OrdinalIgnoreCase),
         // Direct core-peer broadcast (native protocol). Explicit QG_PEERS wins; else
         // bootstrap from QG_PEER_DNS (default corenet.qubic.li) and use QG_PEER_COUNT.
         PeerEndpoints = S("QG_PEERS") is { } pe && pe.Trim().Length > 0
@@ -77,6 +87,17 @@ try
         PeerBroadcastCount = int.TryParse(S("QG_PEER_COUNT"), out var pc) ? pc : 3,
     };
     gwConfig.Validate();
+
+    // Refuse to start with a webhook URL but no (or a too-short) signing secret: events would be
+    // signed with a publicly-computable key, so receivers couldn't tell genuine events from forged
+    // ones. Mirrors the mandatory-QG_API_KEY guard (SEC-005).
+    if (WebhookSecretPolicy.Validate(S("QG_WEBHOOK_URL"), S("QG_WEBHOOK_SECRET")) is { } whErr)
+        throw new InvalidOperationException("Refusing to start: " + whErr);
+
+    // Loudly warn on legal-but-risky configuration (e.g. a single-source quorum) so a fund-safety
+    // downgrade can't happen silently (SEC-011).
+    foreach (var warn in gwConfig.SafetyWarnings())
+        Log.Warning("CONFIG WARNING: {Warning}", warn);
 
     var hotSeed = S("QG_HOT_SEED");
     var statePath = S("QG_STATE_FILE") ?? "/data/gateway.db";
@@ -90,7 +111,13 @@ try
 
     if (seedless)
     {
-        var signerHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        // No auto-redirect: the signer key travels in a header, so a redirecting signer endpoint
+        // must NOT receive it on a follow-up to another host; also bound the response size (SEC-020).
+        var signerHttp = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromSeconds(15),
+            MaxResponseContentBufferSize = 1 * 1024 * 1024
+        };
         if (S("QG_SIGNER_KEY") is { } sk) signerHttp.DefaultRequestHeaders.Add("X-Signer-Key", sk);
         var baseUrl = signerUrl!.TrimEnd('/');
 
@@ -147,7 +174,8 @@ try
     {
         if (ctx.Request.Path.StartsWithSegments("/v1") && apiKey is not null)
         {
-            if (ctx.Request.Headers["X-API-Key"] != apiKey)
+            // Constant-time compare so the key can't be recovered by timing a wrong guess (SEC-015).
+            if (!SecretComparer.Equals(ctx.Request.Headers["X-API-Key"].ToString(), apiKey))
             {
                 app.Logger.LogWarning("Unauthorized {Method} {Path} from {IP}", ctx.Request.Method, ctx.Request.Path, ctx.Connection.RemoteIpAddress);
                 ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
@@ -225,7 +253,7 @@ try
     app.MapPost("/v1/deposit-addresses", async (CreateAddressReq req, CancellationToken ct) =>
     {
         if (engine.Addresses is null) return Results.Problem("deposit addresses disabled (set QG_MASTER_SECRET or QG_SIGNER_URL)", statusCode: 503);
-        if (string.IsNullOrWhiteSpace(req.UserId)) return Results.BadRequest(new { error = "userId required" });
+        if (InputLimits.ValidateUserId(req.UserId) is { } err) return Results.BadRequest(new { error = err });
         var a = await engine.Addresses.DeriveAsync(req.UserId, ct);
         await engine.Deposits.WatchAsync(a, ct);
         return Results.Ok(new { userId = a.UserId, identity = a.Identity.Identity });
@@ -243,7 +271,7 @@ try
     {
         if (engine.Sweeps is null || engine.Addresses is null)
             return Results.Problem("sweeps disabled (need deposit addresses + a signer)", statusCode: 503);
-        if (string.IsNullOrWhiteSpace(req.UserId)) return Results.BadRequest(new { error = "userId required" });
+        if (InputLimits.ValidateUserId(req.UserId) is { } err) return Results.BadRequest(new { error = err });
         var addr = await engine.Addresses.DeriveAsync(req.UserId, ct);
         var job = new SweepRecord
         {
@@ -268,14 +296,17 @@ try
     // --- Withdrawals ----------------------------------------------------------
     app.MapPost("/v1/withdrawals", async (WithdrawReq req, CancellationToken ct) =>
     {
-        if (string.IsNullOrWhiteSpace(req.IdempotencyKey)) return Results.BadRequest(new { error = "idempotencyKey required" });
+        if (InputLimits.ValidateIdempotencyKey(req.IdempotencyKey) is { } kErr) return Results.BadRequest(new { error = kErr });
         if (!QubicIdentity.TryParse(req.ToIdentity ?? "", out _)) return Results.BadRequest(new { error = "invalid toIdentity" });
-        if (req.Amount <= 0) return Results.BadRequest(new { error = "amount must be positive" });
+        if (InputLimits.ValidateAmount(req.Amount) is { } aErr) return Results.BadRequest(new { error = aErr });
         try
         {
             var rec = await engine.Withdrawals.WithdrawAsync(req.IdempotencyKey, req.ToIdentity!, req.Amount, ct);
             return Results.Accepted($"/v1/withdrawals/{rec.IdempotencyKey}", rec);
         }
+        // Fail-fast underfunding guard (QG_REJECT_UNDERFUNDED): the hot wallet can't cover it —
+        // 422 Unprocessable Entity (the request is well-formed but can't be acted on right now).
+        catch (InsufficientBalanceException ex) { return Results.Problem(ex.Message, statusCode: StatusCodes.Status422UnprocessableEntity); }
         // Reusing an idempotency key for a DIFFERENT amount/destination: a client
         // conflict, not a server fault — 409 (the basic args are pre-validated above).
         catch (ArgumentException ex) { return Results.Problem(ex.Message, statusCode: StatusCodes.Status409Conflict); }
