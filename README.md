@@ -86,7 +86,8 @@ does) use `docker-compose.seedless.yml` — see [Seedless mode](#seedless-mode).
 | `QG_DEPOSIT_MODE` | `subscription` (Bob WebSocket push), `polling`, or `auto` (default) |
 | `QG_STATE_FILE` | crash-safe state DB (default `/data/gateway.db` in the image) |
 | `QG_LOG_FILE` | also write the audit log to a rolling daily file (console is always on) |
-| `QG_SIGNER_URL` / `QG_SIGNER_KEY` | point at a remote signer instead of holding seeds — see [seedless](#seedless-mode). `QG_SIGNER_KEY` is required in seedless mode (the signer refuses to start without it) |
+| `QG_SIGNER_URL` / `QG_SIGNER_KEY` | point at a remote signer instead of holding seeds — see [seedless](#seedless-mode). `QG_SIGNER_KEY` is mandatory for the signer (no unauthenticated mode for the seed-holder) |
+| `QG_SIGN_MAX_AMOUNT` | optional per-signature amount ceiling the signer enforces (QU); `0`/unset = no ceiling. The signer also hard-restricts deposit-role sweeps to the hot wallet |
 
 See [`.env.example`](.env.example) for the annotated list.
 
@@ -211,7 +212,7 @@ it. Requires the .NET 10 SDK.
 
 ```bash
 dotnet build -c Release          # build the solution
-dotnet test                      # 118 tests, no network (see below)
+dotnet test                      # 125 tests, no network (see below)
 docker compose up -d --build     # build the images locally instead of pulling
 
 # minimal console reference (tick / balance / address / watch / withdraw / status)
@@ -234,7 +235,7 @@ QG_HOT_SEED=<seed> dotnet run -- withdraw <toIdentity> <amount>
 
 ### Tests
 
-`tests/Qubic.Gateway.Tests` (xUnit, 118 tests, no network) covers the money-path
+`tests/Qubic.Gateway.Tests` (xUnit, 125 tests, no network) covers the money-path
 logic with in-memory fakes: multi-source agreement / 2-of-3 quorum /
 disagreement, tx verification and the "definitively missed" rule, auto/manual
 tick offset and the hard floor of 3, config validation, withdrawal

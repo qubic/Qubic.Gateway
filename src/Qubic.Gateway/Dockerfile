@@ -18,7 +18,7 @@ RUN mkdir -p /data-empty
 # ---- runtime stage ----
 # chiseled: minimal footprint, NO shell/package manager, runs as non-root 'app'.
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime
-ARG VERSION=0.0.1
+ARG VERSION=0.0.2
 LABEL org.opencontainers.image.title="Qubic.Gateway" \
       org.opencontainers.image.description="Programmatic deposits & withdrawals for Qubic — a self-hostable, multi-source-verified hot-wallet gateway. No on-chain code to write." \
       org.opencontainers.image.version="${VERSION}" \

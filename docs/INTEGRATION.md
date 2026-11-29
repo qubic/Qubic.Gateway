@@ -158,14 +158,24 @@ Always verify against the **raw** request body, before JSON parsing.
 
 - **Hot key — seedless mode:** run the gateway with **no** `QG_HOT_SEED` /
   `QG_MASTER_SECRET` and set `QG_SIGNER_URL` to a separate **signer service**
-  (`src/Qubic.Gateway.Signer`) that holds the seeds (ideally HSM-backed, on a
-  private network with no host port). The gateway orchestrates and broadcasts
-  but never sees a seed. The signer **requires `QG_SIGNER_KEY`** (the shared
-  secret the gateway presents as `X-Signer-Key`) and refuses to start without it,
-  so network isolation is never the only barrier; `docker-compose.seedless.yml`
-  makes both `QG_SIGNER_KEY` and `QG_API_KEY` mandatory. Note: remote-signed
-  transactions broadcast via the Bob sources (keep at least one `QG_BOB_URL`),
+  (`src/Qubic.Gateway.Signer`) that holds the seeds (ideally HSM-backed). The
+  gateway orchestrates and broadcasts but never sees a seed. The signer's
+  authority is bounded in depth:
+  - It **requires `QG_SIGNER_KEY`** and refuses to start without it — there is **no**
+    unauthenticated mode for the seed-holder (network isolation is never the only barrier).
+  - It runs on an **`internal: true`** network (no host port is *not* isolation — any
+    container sharing a normal network reaches it); the gateway is dual-homed.
+  - **Deposit-role sweeps may only target the hot wallet** — a leaked key cannot redirect a
+    user's deposit elsewhere.
+  - Optional **`QG_SIGN_MAX_AMOUNT`** caps the amount any single signature may move.
+
+  `docker-compose.seedless.yml` makes `QG_SIGNER_KEY` and `QG_API_KEY` mandatory. Note:
+  remote-signed transactions broadcast via the Bob sources (keep at least one `QG_BOB_URL`),
   since the RPC client cannot relay pre-signed raw bytes.
+- **Minimise the hot float:** a hot signer is intrinsically "key-holder can sign" — the
+  controls above shrink the blast radius but do not remove it. Keep the hot-wallet balance
+  low, monitor its outflows out-of-band, and use an HSM/threshold scheme for larger
+  operations.
 - **Master secret:** keep in a vault; it can regenerate every deposit address.
 - **Network:** the API binds to loopback by default — front it with a TLS proxy
   and keep it on a private network. Whenever a hot wallet is live the gateway

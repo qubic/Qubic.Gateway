@@ -10,7 +10,7 @@ COPY src/ src/
 RUN dotnet publish "src/Qubic.Gateway.Signer/Qubic.Gateway.Signer.csproj" -c Release -o /app /p:UseAppHost=true
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime
-ARG VERSION=0.0.1
+ARG VERSION=0.0.2
 LABEL org.opencontainers.image.title="Qubic.Gateway Signer" \
       org.opencontainers.image.description="Isolated remote signer for seedless Qubic.Gateway — holds the hot seed and deposit master secret and only signs; never broadcasts." \
       org.opencontainers.image.version="${VERSION}" \

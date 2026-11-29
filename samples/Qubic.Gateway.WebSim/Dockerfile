@@ -17,7 +17,7 @@ RUN dotnet publish "samples/Qubic.Gateway.WebSim/Qubic.Gateway.WebSim.csproj" \
 
 # ---- runtime stage (chiseled, non-root, shell-less) ----
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime
-ARG VERSION=0.0.1
+ARG VERSION=0.0.2
 LABEL org.opencontainers.image.title="Qubic.Gateway Web Simulator" \
       org.opencontainers.image.description="Blazor dashboard over the Qubic.Gateway engine — live multi-source consensus, deposits/withdrawals and fault injection. Demo UI." \
       org.opencontainers.image.version="${VERSION}" \
