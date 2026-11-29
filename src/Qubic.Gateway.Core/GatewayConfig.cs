@@ -129,11 +129,13 @@ public sealed class GatewayConfig
     public TimeSpan DepositPollInterval { get; init; } = TimeSpan.FromSeconds(3);
     public TimeSpan TrackPollInterval { get; init; } = TimeSpan.FromSeconds(1);
     /// <summary>
-    /// Upper bound on how long a single transaction is polled for a definitive outcome. A tx
-    /// normally resolves (confirmed / failed / verified-miss) within its tick window; this only
-    /// trips when a source is stuck serving ambiguous status so no verdict can ever form, in which
-    /// case tracking stops and the withdrawal is left Pending to reconcile on restart rather than
-    /// polling forever. Generous by default; 0 disables the cap. See SEC-016.
+    /// Upper bound on the time a single transaction is polled for a definitive outcome — measured
+    /// ONLY over wall-clock during which the agreed head ADVANCED in ticks. A halt or an epoch
+    /// transition (chain stopped, or sources disagreeing) does not count toward it, so the gateway
+    /// waits out a pause instead of giving up. It trips only when the chain keeps ticking yet a
+    /// source stays ambiguous so no verdict can ever form, in which case tracking stops and the
+    /// withdrawal is left Pending to reconcile on restart rather than polling forever. Generous by
+    /// default; 0 disables the cap. See SEC-016.
     /// </summary>
     public TimeSpan TrackMaxDuration { get; init; } = TimeSpan.FromMinutes(10);
 

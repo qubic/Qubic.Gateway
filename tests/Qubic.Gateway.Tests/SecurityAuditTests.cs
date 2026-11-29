@@ -124,28 +124,39 @@ public class SecurityAuditTests
     }
 
     [Fact]
-    public async Task Tracking_that_can_never_resolve_is_bounded_and_leaves_the_withdrawal_Pending()
+    public async Task A_source_stuck_ambiguous_while_ticks_progress_trips_the_indeterminate_cap()
     {
-        // SEC-016 companion: a source that can neither confirm nor let a miss be proven would poll
-        // forever. With a bounded TrackMaxDuration the loop stops and the withdrawal is left Pending
-        // (never guessed as missed/failed, which could double-pay or strand funds).
-        var cfg = Cfg(trackMax: TimeSpan.FromMilliseconds(150));
-        var (a, b, sub, _) = Env(cfg, tick: 1000); // head stays at 1000; target ~1003 never passes → no miss
-        var store = new InMemoryStateStore();
-        // Hashes resolve to NotFound (explicit absence) but the tick never advances, so neither a
-        // confirm nor a definitive miss ever forms — the deadline must break the loop.
+        // SEC-016 companion: the chain keeps ticking forward but a source serves the tx as Pending
+        // forever, so neither a confirm nor a provable miss ever forms. The cap (measured over tick
+        // PROGRESSION) stops the otherwise-infinite poll loop and surfaces an indeterminate result.
+        var cfg = Cfg(trackMax: TimeSpan.FromMilliseconds(100));
+        var (a, b, sub, _) = Env(cfg, tick: 1000);
+        a.OnBroadcast = s => { a.SetTx(s.Hash, TxState.Pending); b.SetTx(s.Hash, TxState.Pending); }; // perpetually ambiguous
 
-        var svc = new WithdrawalService(sub, store, cfg);
-        svc.UseBackgroundToken(CancellationToken.None);
-        await svc.WithdrawAsync("stuck", TestIds.New().Identity, 10, default);
+        using var stop = new CancellationTokenSource();
+        var pump = Task.Run(async () => { while (!stop.IsCancellationRequested) { a.Advance(2); b.Advance(2); await Task.Delay(10); } });
 
-        // Within a bounded time the tracking gives up and the record is Pending, unresolved, no event.
-        var w = await WaitAsync(store, "stuck", r => r.ResolvedUtc is null && r.Attempts.Count > 0, timeoutMs: 3000);
-        await Task.Delay(300); // well past the 150ms cap
-        w = (await store.GetWithdrawalAsync("stuck", default))!;
-        Assert.Equal(TxState.Pending, w.State);
-        Assert.Null(w.ResolvedUtc);
-        Assert.Empty(await store.GetUndeliveredOutboxAsync(default));
+        await Assert.ThrowsAsync<TrackingIndeterminateException>(
+            () => sub.SendAndConfirmAsync(TestIds.New(), 1, null, default));
+        stop.Cancel();
+    }
+
+    [Fact]
+    public async Task A_halted_chain_never_trips_the_cap_the_gateway_just_waits()
+    {
+        // The user's epoch-transition case: while the head does NOT advance (network halted / sources
+        // disagreeing), the cap accrues nothing, so tracking keeps WAITING — it must not give up.
+        var cfg = Cfg(trackMax: TimeSpan.FromMilliseconds(100));
+        var (a, b, sub, _) = Env(cfg, tick: 1000); // head FROZEN at 1000 — no Advance anywhere
+        a.OnBroadcast = s => { a.SetTx(s.Hash, TxState.Pending); b.SetTx(s.Hash, TxState.Pending); };
+
+        using var cts = new CancellationTokenSource();
+        var call = sub.SendAndConfirmAsync(TestIds.New(), 1, null, cts.Token);
+        var done = await Task.WhenAny(call, Task.Delay(500)); // 5x the cap
+
+        Assert.NotSame(call, done); // still tracking after 5x the cap — a halt is not "indeterminate"
+        cts.Cancel();
+        try { await call; } catch (OperationCanceledException) { }
     }
 
     private static async Task<WithdrawalRecord> WaitAsync(IStateStore store, string key, Func<WithdrawalRecord, bool> until, int timeoutMs = 2000)

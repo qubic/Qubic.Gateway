@@ -273,27 +273,43 @@ public sealed class TransactionSubmitter
     /// <summary>Poll until the tx reaches a terminal state or is a verified miss.</summary>
     private async Task<TxState> TrackToOutcomeAsync(string hash, uint target, int attempt, Action<SubmitProgress> report, CancellationToken ct)
     {
-        // Bound the otherwise-unbounded poll loop. Normally one of the three verdicts below ends
-        // it within seconds-to-minutes; the pathological case is a source stuck serving ambiguous
-        // status so NEITHER a confirm NOR a provable miss ever forms, which would poll forever. We
-        // must not GUESS an outcome (a wrong miss resends → double-pay), so after this window we
-        // surface an indeterminate result and the caller leaves the withdrawal Pending to reconcile
-        // on the next start. 0/negative disables the cap. See SEC-016.
-        var deadline = _cfg.TrackMaxDuration > TimeSpan.Zero ? DateTime.UtcNow + _cfg.TrackMaxDuration : (DateTime?)null;
+        // Bound the otherwise-unbounded poll loop, but ONLY against the genuine pathology: a source
+        // stuck serving ambiguous status while the chain keeps ticking forward, so neither a confirm
+        // NOR a provable miss ever forms. The cap therefore accrues ONLY wall-clock during which the
+        // agreed head actually ADVANCED; it does NOT run while the network is halted or sources
+        // disagree (e.g. an epoch transition: the chain stops, then resumes at a higher tick). There
+        // the gateway simply WAITS for ticks to resume — a pause is not an indeterminate tx. When the
+        // cap is reached we must not GUESS an outcome (a wrong miss resends → double-pay), so we
+        // surface an indeterminate result and the caller leaves the withdrawal Pending to reconcile.
+        // 0/negative disables the cap. See SEC-016.
+        TimeSpan progressing = TimeSpan.Zero;
+        uint? lastHead = null;
+        var lastPoll = DateTime.UtcNow;
         while (true)
         {
             await Task.Delay(_cfg.TrackPollInterval, ct).ConfigureAwait(false);
+            var now = DateTime.UtcNow;
 
             var verdict = await _verifier.VerifyTxAsync(hash, ct).ConfigureAwait(false);
             if (verdict.Accepted && verdict.State == TxState.Confirmed) return TxState.Confirmed;
             if (verdict.Accepted && verdict.State == TxState.Failed) return TxState.Failed;
 
-            if (await _verifier.IsDefinitivelyMissedAsync(hash, target, ct).ConfigureAwait(false))
+            // One head read, shared by the miss check and the progression timer below.
+            var head = await _verifier.GetTickAsync(ct).ConfigureAwait(false);
+            if (await _verifier.IsDefinitivelyMissedAsync(hash, target, head, ct).ConfigureAwait(false))
                 return TxState.Expired;
 
-            if (deadline is { } d && DateTime.UtcNow > d)
+            // Accrue toward the cap only when the chain is in agreement AND its head moved forward
+            // since the last poll. A halt (head frozen) or a disagreeing/transitioning network
+            // accrues nothing, so tracking waits indefinitely for the chain to progress.
+            if (head.InAgreement && lastHead is uint prev && head.SafeHead > prev)
+                progressing += now - lastPoll;
+            if (head.InAgreement) lastHead = head.SafeHead;
+            lastPoll = now;
+
+            if (_cfg.TrackMaxDuration > TimeSpan.Zero && progressing > _cfg.TrackMaxDuration)
             {
-                _log.LogError("Tx tracking INDETERMINATE after {Window}: neither confirmed nor a provable miss (sources ambiguous). hash={Hash} tick={Target} — leaving Pending for reconciliation",
+                _log.LogError("Tx tracking INDETERMINATE after {Window} of tick PROGRESSION (a source is stuck ambiguous while the chain advanced): neither confirmed nor a provable miss. hash={Hash} tick={Target} — leaving Pending for reconciliation",
                     _cfg.TrackMaxDuration, hash, target);
                 throw new TrackingIndeterminateException(hash, target);
             }
