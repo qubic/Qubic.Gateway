@@ -19,26 +19,11 @@ if (args.Length > 0 && args[0] == "--healthcheck")
     catch { return 1; }
 }
 
-// --- Serilog bootstrap (Console always; a rolling file when QG_LOG_FILE is set)
-// Full ISO-8601 date-time + offset on every line (containers run UTC → +00:00).
-const string LogTemplate =
-    "[{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} {Level:u3}] {Message:lj}{NewLine}{Exception}";
+// --- Serilog bootstrap (Console always; a rolling daily file when QG_LOG_FILE is set).
+// See AuditLogger: the file sink must NOT use shared:true (it silently wrote nothing under
+// the chiseled read-only container), and SelfLog is wired so a broken sink is never silent.
 var logFile = Environment.GetEnvironmentVariable("QG_LOG_FILE");
-var logCfg = new LoggerConfiguration()
-    .MinimumLevel.Debug()
-    .Enrich.FromLogContext()
-    .Enrich.WithProperty("service", "qubic-gateway")
-    .WriteTo.Console(outputTemplate: LogTemplate);
-if (!string.IsNullOrWhiteSpace(logFile))
-    logCfg = logCfg.WriteTo.File(
-        logFile,
-        outputTemplate: LogTemplate,
-        rollingInterval: RollingInterval.Day,
-        rollOnFileSizeLimit: true,
-        fileSizeLimitBytes: 50 * 1024 * 1024,
-        retainedFileCountLimit: 31,
-        shared: true);
-Log.Logger = logCfg.CreateLogger();
+Log.Logger = Qubic.Gateway.AuditLogger.Create(logFile);
 
 try
 {
@@ -78,6 +63,10 @@ try
         AutoResend = !string.Equals(S("QG_AUTO_RESEND"), "false", StringComparison.OrdinalIgnoreCase),
         MaxResends = int.TryParse(S("QG_MAX_RESENDS"), out var mr) ? mr : 10,
         RejectUnderfundedWithdrawals = string.Equals(S("QG_REJECT_UNDERFUNDED"), "true", StringComparison.OrdinalIgnoreCase),
+        // Robustness knobs (0.0.3): coalesce concurrent tick reads (b1) and park a
+        // rate-limited source instead of hammering it (b2). 0 disables either.
+        TickCacheTtl = int.TryParse(S("QG_TICK_CACHE_MS"), out var tc) ? TimeSpan.FromMilliseconds(tc) : TimeSpan.FromMilliseconds(900),
+        SourceCooldown = int.TryParse(S("QG_SOURCE_COOLDOWN_SECONDS"), out var sc) ? TimeSpan.FromSeconds(sc) : TimeSpan.FromSeconds(5),
         // Direct core-peer broadcast (native protocol). Explicit QG_PEERS wins; else
         // bootstrap from QG_PEER_DNS (default corenet.qubic.li) and use QG_PEER_COUNT.
         PeerEndpoints = S("QG_PEERS") is { } pe && pe.Trim().Length > 0

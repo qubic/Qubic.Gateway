@@ -138,6 +138,29 @@ public sealed class GatewayConfig
     public TimeSpan TickPollInterval { get; init; } = TimeSpan.FromSeconds(1);
     public TimeSpan DepositPollInterval { get; init; } = TimeSpan.FromSeconds(3);
     public TimeSpan TrackPollInterval { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// How long a multi-source tick consensus may be reused across concurrent in-flight
+    /// trackers before a fresh read (b1 — coalesced tick reads). Without it, N concurrent
+    /// transactions each fan a full multi-source tick read every <see cref="TrackPollInterval"/>,
+    /// multiplying load on every endpoint and tripping RPC rate limits; with it, concurrent
+    /// reads inside the window collapse into ONE underlying read. Keep it below the poll
+    /// interval so each cycle still refreshes. 0 disables the cache (every caller reads live).
+    /// Defaults to 0 here (deterministic for library/test callers); the host sets the deployed
+    /// default (900 ms via <c>QG_TICK_CACHE_MS</c>).
+    /// </summary>
+    public TimeSpan TickCacheTtl { get; init; } = TimeSpan.Zero;
+
+    /// <summary>
+    /// After a source returns HTTP 429 / "Too Many Requests", park it for this long (b2 —
+    /// per-source rate-limit cooldown): during the window it is skipped — absent from the
+    /// quorum, exactly as a 429'd source already was — instead of being hammered on every
+    /// poll (which also caused the eject/rejoin churn behind every single 429). Keep it short;
+    /// a parked source simply abstains until it clears. 0 disables the cooldown. Defaults to 0
+    /// here (deterministic for library/test callers); the host sets the deployed default (5 s
+    /// via <c>QG_SOURCE_COOLDOWN_SECONDS</c>).
+    /// </summary>
+    public TimeSpan SourceCooldown { get; init; } = TimeSpan.Zero;
     /// <summary>
     /// Upper bound on the time a single transaction is polled for a definitive outcome — measured
     /// ONLY over wall-clock during which the agreed head ADVANCED in ticks. A halt or an epoch

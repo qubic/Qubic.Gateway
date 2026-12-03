@@ -33,8 +33,18 @@ public sealed class FakeSource : IChainSource
     public void SetTx(string hash, TxState state) => _tx[hash] = state;
     public void Advance(uint by) => Interlocked.Add(ref _tick, by);
 
-    public Task<TickReading> GetTickAsync(CancellationToken ct)
-        => Task.FromResult(Live ? new TickReading(Kind, Name, Tick, Epoch, true) : new TickReading(Kind, Name, 0, 0, false, "down"));
+    // --- test hooks for the robustness work (b1 coalescing / b2 cooldown) -----
+    public int TickCalls;                       // underlying GetTickAsync invocations actually reached
+    public volatile bool RateLimited = false;   // simulate HTTP 429: returns non-live with a "Too Many Requests" error
+    public TimeSpan TickDelay = TimeSpan.Zero;  // slow the read, to exercise single-flight under concurrency
+
+    public async Task<TickReading> GetTickAsync(CancellationToken ct)
+    {
+        Interlocked.Increment(ref TickCalls);
+        if (TickDelay > TimeSpan.Zero) await Task.Delay(TickDelay, ct).ConfigureAwait(false);
+        if (RateLimited) return new TickReading(Kind, Name, 0, 0, false, "HTTP 429 (Too Many Requests)");
+        return Live ? new TickReading(Kind, Name, Tick, Epoch, true) : new TickReading(Kind, Name, 0, 0, false, "down");
+    }
 
     public Task<uint?> GetIndexedTickAsync(CancellationToken ct)
         => Task.FromResult(Live ? (IndexedTickOverride ?? Tick) : (uint?)null);

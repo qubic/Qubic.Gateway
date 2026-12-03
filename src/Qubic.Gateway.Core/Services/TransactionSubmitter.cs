@@ -303,7 +303,9 @@ public sealed class TransactionSubmitter
             if (verdict.Accepted && verdict.State == TxState.Failed) return TxState.Failed;
 
             // One head read, shared by the miss check and the progression timer below.
-            var head = await _verifier.GetTickAsync(ct).ConfigureAwait(false);
+            // Coalesced (b1): concurrent in-flight trackers share one multi-source read
+            // within TickCacheTtl instead of each fanning a full read every poll.
+            var head = await _verifier.GetTickCachedAsync(_cfg.TickCacheTtl, ct).ConfigureAwait(false);
             if (await _verifier.IsDefinitivelyMissedAsync(hash, target, head, ct).ConfigureAwait(false))
                 return TxState.Expired;
 

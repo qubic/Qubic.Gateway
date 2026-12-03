@@ -71,6 +71,57 @@ public sealed class MultiSourceVerifier
         return new TickConsensus(bestHead, epoch, live.Length, inAgreement, readings);
     }
 
+    // --- b1: coalesced tick reads ------------------------------------------------
+    // Many in-flight trackers each need the current head every poll. Served naively,
+    // N concurrent transactions fan N full multi-source tick reads every poll, which
+    // multiplies load on every endpoint (and trips RPC rate limits). GetTickCachedAsync
+    // returns a shared consensus at most maxAge old and collapses concurrent misses into
+    // ONE underlying read (single-flight): the first caller does the real read, the rest
+    // await the same in-flight task. Cancellation of one caller never cancels the shared
+    // read for the others.
+    private readonly object _tickCacheLock = new();
+    private TickConsensus? _cachedTick;
+    private DateTime _cachedTickUtc;
+    private Task<TickConsensus>? _tickInFlight;
+
+    public async Task<TickConsensus> GetTickCachedAsync(TimeSpan maxAge, CancellationToken ct)
+    {
+        if (maxAge <= TimeSpan.Zero) return await GetTickAsync(ct).ConfigureAwait(false);
+        Task<TickConsensus> flight;
+        lock (_tickCacheLock)
+        {
+            if (_cachedTick is { } c && DateTime.UtcNow - _cachedTickUtc <= maxAge)
+                return c;
+            if (_tickInFlight is { } inProgress)
+            {
+                flight = inProgress;
+            }
+            else
+            {
+                // Start the one shared read and capture it in a LOCAL — the continuation below
+                // clears the in-flight slot (even if the read finished synchronously), so we must
+                // not re-read the field after. Clearing on completion is what lets the NEXT miss,
+                // after the TTL lapses, start a fresh read.
+                var started = RefreshTickCoreAsync();
+                _tickInFlight = started;
+                started.ContinueWith(
+                    t => { lock (_tickCacheLock) { if (ReferenceEquals(_tickInFlight, t)) _tickInFlight = null; } },
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                flight = started;
+            }
+        }
+        // WaitAsync so THIS caller's cancellation is honoured without aborting the shared read.
+        return await flight.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<TickConsensus> RefreshTickCoreAsync()
+    {
+        // Decoupled from any single caller's token: a cancelled caller must not fail the shared read.
+        var c = await GetTickAsync(CancellationToken.None).ConfigureAwait(false);
+        lock (_tickCacheLock) { _cachedTick = c; _cachedTickUtc = DateTime.UtcNow; }
+        return c;
+    }
+
     /// <summary>
     /// Verify a transaction's final outcome. Accepted only when enough live
     /// sources report the SAME terminal state (Confirmed or Failed).

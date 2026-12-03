@@ -59,7 +59,12 @@ public sealed class GatewayEngine : IAsyncDisposable
         }
         else
         {
-            src = new List<IChainSource> { new RpcChainSource(config.RpcUrl) };
+            // b2: wrap each real network source in a rate-limit cooldown so a 429'd endpoint
+            // is parked (and skipped) briefly instead of being hammered every poll.
+            IChainSource Guard(IChainSource s) =>
+                config.SourceCooldown > TimeSpan.Zero ? new CooldownChainSource(s, config.SourceCooldown) : s;
+
+            src = new List<IChainSource> { Guard(new RpcChainSource(config.RpcUrl)) };
             // De-duplicate Bob endpoints. The verifier counts SOURCE ENTRIES toward the
             // agreement quorum, so the same endpoint listed twice would otherwise cast two
             // correlated "independent" votes and could satisfy a multi-source threshold by
@@ -73,7 +78,7 @@ public sealed class GatewayEngine : IAsyncDisposable
                     _log.LogWarning("Ignoring duplicate verification source {Bob} (already counted) — it must not inflate the quorum", bob);
                     continue;
                 }
-                src.Add(new BobChainSource(bob, config.BobRpcPath));
+                src.Add(Guard(new BobChainSource(bob, config.BobRpcPath)));
             }
         }
         Sources = src;

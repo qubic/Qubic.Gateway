@@ -2,6 +2,49 @@
 
 All notable changes to Qubic.Gateway are documented here.
 
+## [Unreleased] — 0.0.3 (in progress)
+
+Robustness work prompted by a 22-hour epoch-transition stress run, during which a
+shared RPC (`rpc.qubic.org`) was HTTP-429 rate-limited for long stretches. The
+gateway stayed fund-safe throughout (zero double-pays, every failure was a correct
+"sources not in agreement" refusal), but the load it put on RPC and the way it
+handled a throttled source both made the degradation worse than necessary.
+
+Not yet released — more 0.0.3 changes may land before it ships.
+
+### Fixed — audit log silently not written
+- **The rolling audit file (`QG_LOG_FILE`) wrote nothing in production.** On a live
+  node `/data/logs` stayed empty despite the sink being configured. Root cause
+  (reproduced in a chiseled, read-only container): the file sink used `shared: true`
+  **with** `rollOnFileSizeLimit`, which makes Serilog report the target as "locked" and
+  write nothing there — and the failure was swallowed because SelfLog was never wired.
+  Fix: drop `shared` (a single gateway process never needs cross-process shared writes),
+  pre-create the log directory, and route Serilog's SelfLog to stderr so a broken sink
+  can never fail silently again. Logger setup extracted to `AuditLogger` and tested.
+  Verified end-to-end: the rebuilt image now writes the audit file under the exact
+  read-only/non-root/`/data`-volume conditions where it previously produced nothing.
+
+### Added — rate-limit robustness
+- **Coalesced tick reads (b1).** Concurrent in-flight trackers now share one
+  multi-source tick consensus within a short TTL (single-flight) instead of each
+  fanning a full read every poll — removing the per-transaction tick-read
+  amplification that helped trip RPC's rate limit. Tunable via `QG_TICK_CACHE_MS`
+  (deployed default 900 ms; `MultiSourceVerifier.GetTickCachedAsync`). Library
+  default is 0 (disabled) so library/test callers stay deterministic.
+- **Per-source rate-limit cooldown (b2).** When a source returns HTTP 429 / "Too
+  Many Requests", it is parked for `QG_SOURCE_COOLDOWN_SECONDS` (deployed default
+  5 s) — skipped during the window rather than hammered on every poll (which also
+  drove the eject/rejoin churn behind each 429). A parked source simply abstains
+  from the quorum, so it can only reduce load, never cause a false credit
+  (`CooldownChainSource`).
+
+### Tests
+- +10 discriminating tests (`RobustnessTests`): tick-read coalescing (TTL reuse,
+  zero-TTL bypass, TTL refresh, concurrent single-flight) and the 429 cooldown
+  (park/skip, retry-after-window, healthy-never-parks, 429-only classification,
+  broadcast skip), plus 4 for the audit-sink fix (`AuditLoggerTests`). Suite now
+  **167** tests.
+
 ## [0.0.2] — 2026-11-29
 
 Security-hardening release. Responds to the independent audit **QG-SEC-2026-001
