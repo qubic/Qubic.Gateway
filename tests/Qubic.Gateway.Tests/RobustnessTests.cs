@@ -91,6 +91,24 @@ public class RobustnessTests
         Assert.All(tasks, t => Assert.Equal(100u, t.Result.SafeHead));
     }
 
+    // ---------- tick-agreement tolerance (QG_TICK_TOLERANCE) -----------------
+
+    [Theory]
+    [InlineData(3u, false)]    // the historical default refused the real two-Bob drift
+    [InlineData(10u, true)]    // the raised tolerance accepts it
+    public async Task Tolerance_governs_agreement_at_the_real_five_tick_two_source_drift(uint tolerance, bool expectedAgreement)
+    {
+        // The exact readings from a live "sources not in agreement" refusal on bob01:
+        // RPC was 429'd out, leaving two Bobs 5 ticks apart. tol=3 refuses, tol=10 agrees.
+        var a = new FakeSource(SourceKind.Bob, "Bob(a)") { Tick = 92567895 };
+        var b = new FakeSource(SourceKind.Bob, "Bob(b)") { Tick = 92567890 };
+        var cfg = new GatewayConfig { RpcUrl = "x", BobUrls = new[] { "a", "b" }, MinAgreeingSources = 2, TickAgreementTolerance = tolerance };
+        var v = new MultiSourceVerifier(new IChainSource[] { a, b }, cfg);
+
+        var tick = await v.GetTickAsync(default);
+        Assert.Equal(expectedAgreement, tick.InAgreement);
+    }
+
     // ---------- b2: per-source rate-limit cooldown ---------------------------
 
     private sealed class Clock { public DateTime Now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc); }

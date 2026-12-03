@@ -24,6 +24,13 @@ Not yet released — more 0.0.3 changes may land before it ships.
   Verified end-to-end: the rebuilt image now writes the audit file under the exact
   read-only/non-root/`/data`-volume conditions where it previously produced nothing.
 
+### Changed — tick-agreement tolerance
+- **Tick-agreement tolerance is now configurable and defaults to 10 ticks** (was a
+  hardcoded 3) via `QG_TICK_TOLERANCE`. Small inter-node drift — common under load and
+  at epoch rollover — no longer collapses the quorum (on the stress run, ~42% of the
+  "not in agreement" refusals were a ≤10-tick two-source drift). Affects tick TARGETING
+  only; credit/settlement verification still requires exact agreement.
+
 ### Added — rate-limit robustness
 - **Coalesced tick reads (b1).** Concurrent in-flight trackers now share one
   multi-source tick consensus within a short TTL (single-flight) instead of each

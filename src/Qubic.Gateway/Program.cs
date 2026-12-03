@@ -56,6 +56,11 @@ try
         BobUrls = bobUrls,
         MasterDepositSecret = S("QG_MASTER_SECRET"),
         MinAgreeingSources = int.TryParse(S("QG_MIN_SOURCES"), out var ms) ? ms : Math.Min(2, 1 + bobUrls.Count),
+        // How close (in ticks) sources must be to count as agreeing on the head. Raised to 10
+        // (from the historical 3) so small inter-node drift — common under load and at epoch
+        // rollover — no longer collapses the quorum. Affects tick TARGETING only, never credit/
+        // settlement verification (those require exact agreement). 0 would demand an exact match.
+        TickAgreementTolerance = uint.TryParse(S("QG_TICK_TOLERANCE"), out var tt) ? tt : 10,
         DepositMode = Enum.TryParse<DepositDetectionMode>(S("QG_DEPOSIT_MODE"), ignoreCase: true, out var dm) ? dm : DepositDetectionMode.Auto,
         AutoTickOffset = !string.Equals(S("QG_AUTO_TICK_OFFSET"), "false", StringComparison.OrdinalIgnoreCase),
         AutoTargetLeadSeconds = double.TryParse(S("QG_AUTO_LEAD_SECONDS"), out var ls) ? ls : 10,
