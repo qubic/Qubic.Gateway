@@ -67,14 +67,22 @@ variant (gateway holds no secrets, a separate signer does) ships as
   (console + optional rolling file) of every decision and action.
 - **Seedless option.** Run the gateway holding no secrets, with a separate
   (HSM-backable) signer service that only signs.
+- **Independently audited** (**QG-SEC-2026-001**): shutdown-safe withdrawals (no
+  double-credit on restart), tick-progression-gated tracking (waits out epoch
+  halts), constant-time secret comparison, and a mandatory webhook secret.
 
 ## Image tags
 
 | Tag | What |
 |---|---|
-| `qubiccore/gateway:latest` · `:0.0.1` | current release (`0.0.1`) |
+| `qubiccore/gateway:latest` | latest release |
+| `qubiccore/gateway:<x.y.z>` | a specific pinned release |
 | `qubiccore/gateway-websim` | web simulator (demo dashboard) |
 | `qubiccore/gateway-signer` | remote signer for seedless mode |
+
+Each release is published as both `:<x.y.z>` and `:latest`. Pin the version tag
+(not `:latest`) in production for reproducible deploys. See the
+[GitHub releases](https://github.com/qubic/Qubic.Gateway/releases) for versions.
 
 ## Key configuration
 
