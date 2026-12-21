@@ -53,6 +53,7 @@ public sealed class GatewayEngine : IAsyncDisposable
         _log = lf.CreateLogger<GatewayEngine>();
 
         List<IChainSource> src;
+        IChainSource? authoritative = null;
         if (sources is not null)
         {
             src = sources.ToList(); // caller-supplied (e.g. the web sim's controllable sources)
@@ -80,10 +81,21 @@ public sealed class GatewayEngine : IAsyncDisposable
                 }
                 src.Add(Guard(new BobChainSource(bob, config.BobRpcPath)));
             }
+
+            // Authoritative mode: a dedicated, UNWRAPPED (no cooldown — trusted own infra)
+            // Bob used as the sole verification source while healthy. Add it to the source
+            // list for broadcast too, unless its endpoint is already configured.
+            if (config.AuthoritativeEnabled)
+            {
+                authoritative = new BobChainSource(config.AuthoritativeUrl!, config.BobRpcPath, name: $"Authoritative({NormalizeEndpoint(config.AuthoritativeUrl!)})");
+                if (seen.Add(NormalizeEndpoint(config.AuthoritativeUrl!))) src.Add(authoritative);
+                _log.LogWarning("AUTHORITATIVE MODE: {Url} is the SOLE verification source while healthy; public sources are broadcast-only. Fallback on failure: {Fallback}.",
+                    config.AuthoritativeUrl, config.AuthoritativeFallback);
+            }
         }
         Sources = src;
 
-        Verifier = new MultiSourceVerifier(src, config);
+        Verifier = new MultiSourceVerifier(src, config, authoritative);
         Tick = new TickProvider(Verifier, config, lf.CreateLogger<TickProvider>());
         Submitter = new TransactionSubmitter(Verifier, Tick, signer, config, lf.CreateLogger<TransactionSubmitter>());
         Withdrawals = new WithdrawalService(Submitter, store, config, lf.CreateLogger<WithdrawalService>());

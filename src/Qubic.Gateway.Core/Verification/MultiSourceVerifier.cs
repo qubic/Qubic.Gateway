@@ -30,13 +30,72 @@ public sealed class MultiSourceVerifier
     private readonly IReadOnlyList<IChainSource> _sources;
     private readonly GatewayConfig _cfg;
 
-    public MultiSourceVerifier(IReadOnlyList<IChainSource> sources, GatewayConfig cfg)
+    // Authoritative mode: when set, this single trusted source is the SOLE truth for
+    // verification while it is healthy; public sources fall to broadcast-only. See the
+    // authority gate below. Null = normal multi-source quorum.
+    private readonly IChainSource? _authoritative;
+    private readonly IReadOnlyList<IChainSource> _authoritativeOnly;
+
+    public MultiSourceVerifier(IReadOnlyList<IChainSource> sources, GatewayConfig cfg, IChainSource? authoritative = null)
     {
         _sources = sources;
         _cfg = cfg;
+        _authoritative = authoritative;
+        _authoritativeOnly = authoritative is null ? Array.Empty<IChainSource>() : new[] { authoritative };
     }
 
     public IReadOnlyList<IChainSource> Sources => _sources;
+
+    // ---- Authority gate ------------------------------------------------------
+    // Every verification method resolves, per call, WHICH sources decide and with what
+    // threshold — or that it must WAIT. In normal mode this is always (all sources,
+    // MinAgreeingSources). In authoritative mode: when the authoritative source is healthy
+    // it alone decides (threshold 1, public sources untouched); when it is down/out-of-sync
+    // the configured fallback applies — Quorum (revert to the public multi-source quorum) or
+    // Wait (return the not-accepted result, which every caller already handles as "retry").
+    private readonly object _healthLock = new();
+    private uint _authLastTick;
+    private DateTime _authLastAdvanceUtc = DateTime.MinValue;
+    private DateTime _authLastEvalUtc = DateTime.MinValue;
+    private bool _authHealthy;
+    // Re-evaluate health at most this often (one cheap authoritative tick read, shared across
+    // all callers). Derived from the staleness bound — ~1s in production (15s staleness),
+    // proportionally smaller for a short bound — clamped to [20ms, 1s].
+    private TimeSpan HealthEvalInterval =>
+        TimeSpan.FromMilliseconds(Math.Clamp(_cfg.AuthoritativeMaxStaleness.TotalMilliseconds / 3, 20, 1000));
+
+    private async Task<bool> IsAuthoritativeHealthyAsync(CancellationToken ct)
+    {
+        lock (_healthLock)
+            if (DateTime.UtcNow - _authLastEvalUtc < HealthEvalInterval) return _authHealthy;
+
+        TickReading r;
+        try { r = await _authoritative!.GetTickAsync(ct).ConfigureAwait(false); }
+        catch (Exception ex) { r = new TickReading(_authoritative!.Kind, _authoritative.Name, 0, 0, Live: false, ex.Message); }
+
+        lock (_healthLock)
+        {
+            var now = DateTime.UtcNow;
+            _authLastEvalUtc = now;
+            if (r.Live && r.Tick > 0)
+            {
+                // Advancing = healthy; frozen past the staleness window = out of sync.
+                if (_authLastAdvanceUtc == DateTime.MinValue || r.Tick > _authLastTick) { _authLastTick = r.Tick; _authLastAdvanceUtc = now; }
+                _authHealthy = now - _authLastAdvanceUtc <= _cfg.AuthoritativeMaxStaleness;
+            }
+            else _authHealthy = false;   // unreachable
+            return _authHealthy;
+        }
+    }
+
+    private async Task<(IReadOnlyList<IChainSource> sources, int threshold, bool wait)> ResolveAuthorityAsync(CancellationToken ct)
+    {
+        if (_authoritative is null) return (_sources, _cfg.MinAgreeingSources, false);                 // mode off
+        if (await IsAuthoritativeHealthyAsync(ct).ConfigureAwait(false)) return (_authoritativeOnly, 1, false); // pure authoritative
+        if (_cfg.AuthoritativeFallback == AuthoritativeFallbackMode.Quorum)
+            return (_sources, _cfg.MinAgreeingSources, false);                                         // fall back to quorum
+        return (_authoritativeOnly, 1, true);                                                         // wait for recovery
+    }
 
     /// <summary>
     /// Agreed current tick. We take the MIN of live sources (the head all of
@@ -46,7 +105,10 @@ public sealed class MultiSourceVerifier
     /// </summary>
     public async Task<TickConsensus> GetTickAsync(CancellationToken ct)
     {
-        var readings = await Task.WhenAll(_sources.Select(s => s.GetTickAsync(ct))).ConfigureAwait(false);
+        var (srcs, threshold, wait) = await ResolveAuthorityAsync(ct).ConfigureAwait(false);
+        if (wait) return new TickConsensus(0, 0, 0, false, Array.Empty<TickReading>());
+
+        var readings = await Task.WhenAll(srcs.Select(s => s.GetTickAsync(ct))).ConfigureAwait(false);
         var live = readings.Where(r => r.Live && r.Tick > 0).ToArray();
         if (live.Length == 0)
             return new TickConsensus(0, 0, 0, false, readings);
@@ -66,7 +128,7 @@ public sealed class MultiSourceVerifier
             int count = j - i + 1;
             if (count > bestCount) { bestCount = count; bestHead = ticks[i]; }
         }
-        var inAgreement = bestCount >= _cfg.MinAgreeingSources;
+        var inAgreement = bestCount >= threshold;
         var epoch = live.OrderByDescending(r => r.Tick).First().Epoch;
         return new TickConsensus(bestHead, epoch, live.Length, inAgreement, readings);
     }
@@ -128,15 +190,18 @@ public sealed class MultiSourceVerifier
     /// </summary>
     public async Task<TxVerdict> VerifyTxAsync(string txHash, CancellationToken ct)
     {
-        var readings = await Task.WhenAll(_sources.Select(s => s.GetTxStatusAsync(txHash, ct))).ConfigureAwait(false);
+        var (srcs, threshold, wait) = await ResolveAuthorityAsync(ct).ConfigureAwait(false);
+        if (wait) return new TxVerdict(TxState.Pending, 0, 0, false, Array.Empty<TxStatusReading>());
+
+        var readings = await Task.WhenAll(srcs.Select(s => s.GetTxStatusAsync(txHash, ct))).ConfigureAwait(false);
         var live = readings.Where(r => r.Live).ToArray();
 
         int confirmed = live.Count(r => r.State == TxState.Confirmed);
         int failed = live.Count(r => r.State == TxState.Failed);
 
-        if (confirmed >= _cfg.MinAgreeingSources)
+        if (confirmed >= threshold)
             return new TxVerdict(TxState.Confirmed, confirmed, live.Length, true, readings);
-        if (failed >= _cfg.MinAgreeingSources)
+        if (failed >= threshold)
             return new TxVerdict(TxState.Failed, failed, live.Length, true, readings);
 
         // No quorum yet → still pending from the gateway's point of view.
@@ -164,11 +229,14 @@ public sealed class MultiSourceVerifier
     public async Task<bool> IsDefinitivelyMissedAsync(string txHash, uint targetTick, TickConsensus tick, CancellationToken ct)
     {
         if (!tick.InAgreement) return false;                          // can't be sure while sources disagree
-        // An agreeing cluster of >= MinAgreeingSources sources has all reached a
-        // head safely past the target tick (SafeHead is that cluster's MIN). Those
-        // same sources are the ones that must then report explicit absence below,
-        // so "enough sources have a head past the tick" is already guaranteed here.
+        // An agreeing cluster of >= threshold sources has all reached a head safely past
+        // the target tick (SafeHead is that cluster's MIN). Those same sources are the ones
+        // that must then report explicit absence below, so "enough sources have a head past
+        // the tick" is already guaranteed here.
         if (tick.SafeHead <= targetTick + _cfg.ExpiryGraceTicks) return false; // tick not safely past yet
+
+        var (srcs, threshold, wait) = await ResolveAuthorityAsync(ct).ConfigureAwait(false);
+        if (wait) return false;   // waiting for the authoritative source → never declare a miss (no unsafe resend)
 
         // Per source, read INDEX DEPTH FIRST, then the tx status — sequentially, so
         // the coverage we trust is observed NO LATER than the NotFound. (Reading them
@@ -176,7 +244,7 @@ public sealed class MultiSourceVerifier
         // report a caught-up index, pairing a stale absence with fresh coverage and
         // faking a miss.) The index only advances, so "covered at the index read"
         // implies "covered at the later status read". Sources run in parallel.
-        var probes = await Task.WhenAll(_sources.Select(async s =>
+        var probes = await Task.WhenAll(srcs.Select(async s =>
         {
             uint? ix;
             try { ix = await s.GetIndexedTickAsync(ct).ConfigureAwait(false); }
@@ -186,7 +254,7 @@ public sealed class MultiSourceVerifier
             return (status, covered);
         })).ConfigureAwait(false);
 
-        if (probes.Count(p => p.status.Live) < _cfg.MinAgreeingSources) return false; // not enough visibility
+        if (probes.Count(p => p.status.Live) < threshold) return false; // not enough visibility
 
         // A "miss" requires EXPLICIT absence: NOT ONE live source reports the tx as
         // Pending/Confirmed/Failed. A source that hasn't indexed the tick yet, or
@@ -200,7 +268,7 @@ public sealed class MultiSourceVerifier
         // already covered the target tick. Sync head ahead of the transaction index
         // is NOT proof of absence — the tx could sit in a tick not yet processed.
         int coveringAbsence = probes.Count(p => p.status.Live && p.status.State == TxState.NotFound && p.covered);
-        return coveringAbsence >= _cfg.MinAgreeingSources;
+        return coveringAbsence >= threshold;
     }
 
     /// <summary>
@@ -216,10 +284,13 @@ public sealed class MultiSourceVerifier
     public async Task<DepositVerification> VerifyIncomingTransferAsync(
         QubicIdentity identity, string txHash, uint aroundTick, uint window, CancellationToken ct)
     {
+        var (srcs, threshold, wait) = await ResolveAuthorityAsync(ct).ConfigureAwait(false);
+        if (wait) return new DepositVerification(false, 0, 0, 0, 0);
+
         uint lo = aroundTick > window ? aroundTick - window : 0;
         uint hi = aroundTick + window;
 
-        var perSource = await Task.WhenAll(_sources.Select(async s =>
+        var perSource = await Task.WhenAll(srcs.Select(async s =>
         {
             try { return (ok: true, list: await s.GetIncomingTransfersAsync(identity, lo, hi, ct).ConfigureAwait(false)); }
             catch { return (ok: false, list: (IReadOnlyList<IncomingTransfer>)Array.Empty<IncomingTransfer>()); }
@@ -241,19 +312,22 @@ public sealed class MultiSourceVerifier
 
         // Largest group that agrees on BOTH amount and inclusion tick wins.
         var group = matches.GroupBy(m => (m.Amount, m.Tick)).OrderByDescending(g => g.Count()).First();
-        bool accepted = group.Count() >= _cfg.MinAgreeingSources;
+        bool accepted = group.Count() >= threshold;
         return new DepositVerification(accepted, group.Key.Amount, group.Key.Tick, group.Count(), responding);
     }
 
     public async Task<BalanceVerdict> VerifyBalanceAsync(QubicIdentity identity, CancellationToken ct)
     {
-        var readings = await Task.WhenAll(_sources.Select(s => s.GetBalanceAsync(identity, ct))).ConfigureAwait(false);
+        var (srcs, threshold, wait) = await ResolveAuthorityAsync(ct).ConfigureAwait(false);
+        if (wait) return new BalanceVerdict(0, 0, 0, false, Array.Empty<BalanceReading>());
+
+        var readings = await Task.WhenAll(srcs.Select(s => s.GetBalanceAsync(identity, ct))).ConfigureAwait(false);
         var live = readings.Where(r => r.Live).ToArray();
         if (live.Length == 0) return new BalanceVerdict(0, 0, 0, false, readings);
 
         // Group identical balances; the largest agreeing group wins.
         var group = live.GroupBy(r => r.Amount).OrderByDescending(g => g.Count()).First();
-        var accepted = group.Count() >= _cfg.MinAgreeingSources;
+        var accepted = group.Count() >= threshold;
         return new BalanceVerdict(group.Key, group.Count(), live.Length, accepted, readings);
     }
 }

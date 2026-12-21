@@ -3,6 +3,15 @@ namespace Qubic.Gateway.Core;
 /// <summary>Deposit discovery strategy.</summary>
 public enum DepositDetectionMode { Auto, Subscription, Polling }
 
+/// <summary>What the gateway does when the authoritative source is down / out of sync.</summary>
+public enum AuthoritativeFallbackMode
+{
+    /// <summary>Wait for the authoritative source to recover; never let public sources decide.</summary>
+    Wait,
+    /// <summary>Fall back to the normal multi-source quorum over the remaining sources.</summary>
+    Quorum,
+}
+
 /// <summary>
 /// All tunables for the gateway engine. Everything here maps 1:1 to an
 /// environment variable in the hosted gateway, so operators configure the
@@ -172,6 +181,29 @@ public sealed class GatewayConfig
     /// </summary>
     public TimeSpan TrackMaxDuration { get; init; } = TimeSpan.FromMinutes(10);
 
+    // --- Authoritative mode (own Bob as the sole source of truth) --------
+    /// <summary>
+    /// When set, enables AUTHORITATIVE MODE: this URL (an own, trusted Bob node) becomes the
+    /// SOLE source of truth for ALL verification — tick targeting, withdrawal confirm/fail,
+    /// miss/resend, balance AND deposit credits. Public RPC/Bob sources are then used for
+    /// broadcast/redundancy only and are NOT cross-checked. A deliberate single-node trust
+    /// model: the multi-source Byzantine protection is disabled while the authoritative source
+    /// is healthy. Null/empty = off (normal multi-source quorum).
+    /// </summary>
+    public string? AuthoritativeUrl { get; init; }
+
+    /// <summary>What to do when the authoritative source is down or out of sync. Default Wait.</summary>
+    public AuthoritativeFallbackMode AuthoritativeFallback { get; init; } = AuthoritativeFallbackMode.Wait;
+
+    /// <summary>
+    /// How long the authoritative source's tick may fail to advance before it is deemed
+    /// out-of-sync (unhealthy) and the fallback applies. Also covers unreachability.
+    /// </summary>
+    public TimeSpan AuthoritativeMaxStaleness { get; init; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>True when authoritative mode is configured.</summary>
+    public bool AuthoritativeEnabled => !string.IsNullOrWhiteSpace(AuthoritativeUrl);
+
     public void Validate()
     {
         if (string.IsNullOrWhiteSpace(RpcUrl)) throw new ArgumentException("RpcUrl is required.");
@@ -182,6 +214,8 @@ public sealed class GatewayConfig
         var sources = 1 + BobUrls.Count;
         if (MinAgreeingSources > sources)
             throw new ArgumentException($"MinAgreeingSources ({MinAgreeingSources}) exceeds configured sources ({sources}). Add a Bob URL or lower the policy.");
+        if (AuthoritativeEnabled && !Uri.TryCreate(AuthoritativeUrl, UriKind.Absolute, out _))
+            throw new ArgumentException($"AuthoritativeUrl must be an absolute URL (got '{AuthoritativeUrl}').");
     }
 
     /// <summary>
@@ -193,7 +227,11 @@ public sealed class GatewayConfig
     public IReadOnlyList<string> SafetyWarnings()
     {
         var warnings = new List<string>();
-        if (MinAgreeingSources == 1)
+        if (AuthoritativeEnabled)
+            warnings.Add($"AUTHORITATIVE MODE: all verification (including deposit CREDITS) trusts the SINGLE node " +
+                         $"{AuthoritativeUrl}; the multi-source Byzantine protection is DISABLED while it is healthy. " +
+                         $"On it going down/out-of-sync the gateway will {(AuthoritativeFallback == AuthoritativeFallbackMode.Quorum ? "fall back to the public quorum" : "WAIT for it to recover")}.");
+        if (MinAgreeingSources == 1 && !AuthoritativeEnabled)
             warnings.Add("MinAgreeingSources=1: credits and settlements will trust a SINGLE source — the multi-source " +
                          "verification that guards against a lying or faulty node is effectively DISABLED. Use >= 2 in production.");
         if (!AutoTickOffset && TickOffset <= MinSafeOffset)

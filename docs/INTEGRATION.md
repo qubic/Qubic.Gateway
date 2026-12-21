@@ -190,7 +190,10 @@ Always verify against the **raw** request body, before JSON parsing.
 - **Webhooks:** verify the HMAC and dedupe by id / tx hash; make handlers
   idempotent (a webhook may be retried).
 - **Finality policy:** keep ≥ 2 sources (`QG_MIN_SOURCES`) so a single lagging
-  or forked endpoint can never cause a false credit.
+  or forked endpoint can never cause a false credit. If you run your **own** Bob
+  node you can instead set `QG_AUTHORITATIVE_URL` to make it the sole source of
+  truth (public sources become broadcast-only) — a single-node trust model with a
+  `wait`/`quorum` fallback; see the README's *Authoritative mode*.
 
 ## API quick reference
 

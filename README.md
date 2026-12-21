@@ -70,6 +70,12 @@ does) use `docker-compose.seedless.yml` — see [Seedless mode](#seedless-mode).
 | `QG_RPC_URL` | RPC endpoint (default `https://rpc.qubic.org`) |
 | `QG_BOB_URL` | Bob endpoints (comma-separated). Empty → the two public Bobs; `none` → RPC-only |
 | `QG_MIN_SOURCES` | sources that must agree before a credit/send (default `min(2, #sources)`) |
+| `QG_TICK_TOLERANCE` | how near (ticks) sources must be to count as agreeing on the head (default `10`); tick-targeting only |
+| `QG_TICK_CACHE_MS` | reuse one tick consensus across concurrent trackers for this long (default `900`; cuts RPC load) |
+| `QG_SOURCE_COOLDOWN_SECONDS` | park a source that returns HTTP 429 for this long instead of hammering it (default `5`) |
+| `QG_AUTHORITATIVE_URL` | own, trusted Bob to use as the **sole** source of truth while healthy — see [authoritative mode](#authoritative-mode). Empty = normal quorum |
+| `QG_AUTHORITATIVE_FALLBACK` | if the authoritative Bob is down/out-of-sync: `wait` (default) or `quorum` |
+| `QG_AUTHORITATIVE_MAX_STALENESS_SECONDS` | tick-advance staleness before the authoritative Bob is deemed out-of-sync (default `15`) |
 | `QG_HOT_SEED` | hot-wallet seed (55 letters); required for withdrawals (omit for deposit-only) |
 | `QG_MASTER_SECRET` | secret from which per-user deposit seeds are derived (keep in a vault) |
 | `QG_API_KEY` | key clients must send as `X-API-Key` on `/v1/*`. Required when a hot wallet is configured — the gateway refuses to start without it unless `QG_ALLOW_NO_AUTH=true` |
@@ -158,6 +164,39 @@ resolution, and every webhook attempt.
    reaches the computors even if every HTTP gateway is unhealthy. If no route acks,
    the same bytes are re-sent a few times (real delay, inside the lead window)
    before the tx is tracked to a verified miss — never marked failed on a timeout.
+
+---
+
+## Authoritative mode
+
+If you run your **own** Bob node on trusted infrastructure, you can make it the
+**sole source of truth** instead of adjudicating a quorum of endpoints you don't
+control (public RPC/Bobs that get rate-limited or drift apart under load):
+
+```bash
+QG_AUTHORITATIVE_URL=https://your-bob.internal   # enables the mode
+QG_AUTHORITATIVE_FALLBACK=wait                   # or: quorum
+```
+
+While your Bob is healthy it alone decides **every** verification fact — tick
+targeting, withdrawal confirm/fail, miss/resend, balance **and deposit credits**.
+Public sources drop to **broadcast/redundancy only** and are not cross-checked.
+This is a deliberate **single-node trust model**: the multi-source Byzantine
+protection is disabled while your node is healthy, so the gateway logs a loud
+startup warning. It's the right trade-off only when you operate and trust that
+node.
+
+If your Bob goes down or falls out of sync (its tick stops advancing for
+`QG_AUTHORITATIVE_MAX_STALENESS_SECONDS`, default 15 s), the fallback decides:
+
+- **`wait`** (default) — pause credit/settlement decisions until it recovers;
+  never let public sources decide. Fail-closed.
+- **`quorum`** — revert to the normal multi-source quorum over the public sources.
+
+Either way nothing settles on an unverified fact. Deposit **discovery** still
+spans every configured Bob (so you never miss an inbound), but **crediting** is
+gated by your authoritative node; for full isolation, set `QG_BOB_URL` to your own
+Bob alone.
 
 ---
 

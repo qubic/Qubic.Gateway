@@ -24,6 +24,21 @@ Not yet released — more 0.0.3 changes may land before it ships.
   Verified end-to-end: the rebuilt image now writes the audit file under the exact
   read-only/non-root/`/data`-volume conditions where it previously produced nothing.
 
+### Added — authoritative mode (own Bob as the sole source of truth)
+- **`QG_AUTHORITATIVE_URL`** points the gateway at an own, trusted Bob node that becomes
+  the **sole** source of truth for ALL verification — tick targeting, withdrawal
+  confirm/fail, miss/resend, balance AND deposit credits — while it is healthy. Public
+  RPC/Bob sources fall to **broadcast/redundancy only** and are not cross-checked. A
+  deliberate single-node trust model that sidesteps public-source rate-limits and drift;
+  the startup safety warning states that multi-source Byzantine protection is disabled.
+- **Fallback is a switch** (`QG_AUTHORITATIVE_FALLBACK`, default `wait`): if the own Bob
+  goes down or out of sync (tick frozen past `QG_AUTHORITATIVE_MAX_STALENESS_SECONDS`,
+  default 15 s), the gateway either **waits** for it to recover (never lets public sources
+  decide) or falls back to the normal multi-source **quorum**. Every "wait" outcome reuses
+  the existing degraded-but-safe handling (refuse/retry), so nothing settles on an
+  unverified fact. Implemented as an authority gate in `MultiSourceVerifier`; +8 tests
+  (`AuthoritativeModeTests`). Off by default.
+
 ### Changed — tick-agreement tolerance
 - **Tick-agreement tolerance is now configurable and defaults to 10 ticks** (was a
   hardcoded 3) via `QG_TICK_TOLERANCE`. Small inter-node drift — common under load and
@@ -49,8 +64,8 @@ Not yet released — more 0.0.3 changes may land before it ships.
 - +10 discriminating tests (`RobustnessTests`): tick-read coalescing (TTL reuse,
   zero-TTL bypass, TTL refresh, concurrent single-flight) and the 429 cooldown
   (park/skip, retry-after-window, healthy-never-parks, 429-only classification,
-  broadcast skip), plus 4 for the audit-sink fix (`AuditLoggerTests`). Suite now
-  **167** tests.
+  broadcast skip), plus 4 for the audit-sink fix (`AuditLoggerTests`), 2 for the tick
+  tolerance, and 8 for authoritative mode. Suite now **177** tests.
 
 ## [0.0.2] — 2026-11-29
 

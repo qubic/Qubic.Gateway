@@ -72,6 +72,11 @@ try
         // rate-limited source instead of hammering it (b2). 0 disables either.
         TickCacheTtl = int.TryParse(S("QG_TICK_CACHE_MS"), out var tc) ? TimeSpan.FromMilliseconds(tc) : TimeSpan.FromMilliseconds(900),
         SourceCooldown = int.TryParse(S("QG_SOURCE_COOLDOWN_SECONDS"), out var sc) ? TimeSpan.FromSeconds(sc) : TimeSpan.FromSeconds(5),
+        // Authoritative mode: an own, trusted Bob as the sole source of truth while healthy.
+        AuthoritativeUrl = S("QG_AUTHORITATIVE_URL"),
+        AuthoritativeFallback = string.Equals(S("QG_AUTHORITATIVE_FALLBACK"), "quorum", StringComparison.OrdinalIgnoreCase)
+            ? AuthoritativeFallbackMode.Quorum : AuthoritativeFallbackMode.Wait,
+        AuthoritativeMaxStaleness = int.TryParse(S("QG_AUTHORITATIVE_MAX_STALENESS_SECONDS"), out var ast) ? TimeSpan.FromSeconds(ast) : TimeSpan.FromSeconds(15),
         // Direct core-peer broadcast (native protocol). Explicit QG_PEERS wins; else
         // bootstrap from QG_PEER_DNS (default corenet.qubic.li) and use QG_PEER_COUNT.
         PeerEndpoints = S("QG_PEERS") is { } pe && pe.Trim().Length > 0
