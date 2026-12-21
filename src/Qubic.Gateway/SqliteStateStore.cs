@@ -267,6 +267,20 @@ public sealed class SqliteStateStore : IStateStore, IDisposable
         return 0;
     });
 
+    public Task IncrementOutboxAttemptsAsync(string id, CancellationToken ct) => Locked(() =>
+    {
+        // Re-read, bump the attempt counter, write back (the JSON blob stays the source of truth).
+        var e = GetJson<OutboxEvent>("SELECT json FROM outbox WHERE id=$k", id);
+        if (e is null || e.Delivered) return 0;
+        e.Attempts++;
+        using var c = _db.CreateCommand();
+        c.CommandText = "UPDATE outbox SET json=$j WHERE id=$id";
+        c.Parameters.AddWithValue("$id", id);
+        c.Parameters.AddWithValue("$j", JsonSerializer.Serialize(e, J));
+        c.ExecuteNonQuery();
+        return 0;
+    });
+
     private T? GetJson<T>(string sql, string key) where T : class
     {
         using var c = _db.CreateCommand();

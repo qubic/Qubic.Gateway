@@ -155,7 +155,14 @@ public class StoreTests
         var pending = await s.GetUndeliveredOutboxAsync(ct);
         Assert.Single(pending);
         Assert.Equal("evt-1", pending[0].Id);
+        Assert.Equal(0, pending[0].Attempts);
+        // Failed delivery attempts are counted and PERSIST in the blob.
+        await s.IncrementOutboxAttemptsAsync("evt-1", ct);
+        await s.IncrementOutboxAttemptsAsync("evt-1", ct);
+        Assert.Equal(2, (await s.GetUndeliveredOutboxAsync(ct)).Single().Attempts);
         await s.MarkOutboxDeliveredAsync("evt-1", ct);
+        Assert.Empty(await s.GetUndeliveredOutboxAsync(ct));
+        await s.IncrementOutboxAttemptsAsync("evt-1", ct);   // delivered → no-op, nothing requeued
         Assert.Empty(await s.GetUndeliveredOutboxAsync(ct));
 
         // Conditional atomic Seen→Credited + outbox (crash-safety AND credit-once):

@@ -157,6 +157,11 @@ public sealed class InMemoryStateStore : IStateStore
         if (_outbox.TryGetValue(id, out var e)) { e.Delivered = true; e.DeliveredUtc = DateTime.UtcNow; }
         return Task.CompletedTask;
     }
+    public Task IncrementOutboxAttemptsAsync(string id, CancellationToken ct)
+    {
+        if (_outbox.TryGetValue(id, out var e) && !e.Delivered) e.Attempts++;
+        return Task.CompletedTask;
+    }
 }
 
 public static class TestIds

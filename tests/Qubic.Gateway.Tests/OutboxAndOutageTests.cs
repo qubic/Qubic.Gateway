@@ -245,4 +245,23 @@ public class OutboxAndOutageTests
         Assert.Equal("withdrawal.confirmed", evt.Type);
         Assert.Equal("withdrawal.confirmed:k", evt.Id);
     }
+
+    // ---- Attempt counter: a failing webhook delivery is counted per retry ----
+    [Fact]
+    public async Task Failed_delivery_attempts_increment_the_counter_and_freeze_once_delivered()
+    {
+        var store = new InMemoryStateStore();
+        await store.EnqueueOutboxAsync(OutboxEvent.For("deposit.credited", "evt-1", new { x = 1 }), default);
+
+        // Three failed cycles, as the pump records them when a webhook POST fails.
+        await store.IncrementOutboxAttemptsAsync("evt-1", default);
+        await store.IncrementOutboxAttemptsAsync("evt-1", default);
+        await store.IncrementOutboxAttemptsAsync("evt-1", default);
+        Assert.Equal(3, (await store.GetUndeliveredOutboxAsync(default)).Single().Attempts);
+
+        // Once delivered, a late increment must not advance the counter (it's a no-op).
+        await store.MarkOutboxDeliveredAsync("evt-1", default);
+        await store.IncrementOutboxAttemptsAsync("evt-1", default);
+        Assert.Empty(await store.GetUndeliveredOutboxAsync(default));   // delivered, so off the queue
+    }
 }

@@ -63,6 +63,11 @@ Not yet released — more 0.0.3 changes may land before it ships.
   subscription resume logic lives in the library rather than the gateway (#8.4); a legacy bare-logId
   cursor still resumes unchanged.
 
+### Fixed dead property OutboxEvent.Attempts
+- **`OutboxEvent.Attempts` was a counter nothing ever advanced.** The webhook pump now records each failed.
+  Every webhook delivery log line (delivered / rejected / timed-out / failed) now carries
+  `attempt=N`, so a struggling event is visible without correlating across lines.
+
 ### Fixed — audit log silently not written
 - **The rolling audit file (`QG_LOG_FILE`) wrote nothing in production.** On a live
   node `/data/logs` stayed empty despite the sink being configured. Root cause

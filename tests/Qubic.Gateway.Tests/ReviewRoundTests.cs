@@ -104,7 +104,7 @@ public class ReviewRoundTests
 
         // Worker token is NOT cancelled — this is a request timeout, which must be swallowed
         // and reported as a retryable failure (pre-fix: the OCE escaped the dispatcher).
-        var ok = await disp.TryDeliverAsync("deposit.credited", "evt-1", "{}", CancellationToken.None);
+        var ok = await disp.TryDeliverAsync("deposit.credited", "evt-1", "{}", ct: CancellationToken.None);
         Assert.False(ok);
     }
 

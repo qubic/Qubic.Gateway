@@ -30,7 +30,8 @@ public sealed class WebhookDispatcher
     public bool Enabled => !string.IsNullOrWhiteSpace(_url);
 
     /// <summary>One delivery attempt of a pre-serialized event body. Returns true on a 2xx.</summary>
-    public async Task<bool> TryDeliverAsync(string eventType, string eventId, string body, CancellationToken ct = default)
+    /// <param name="attempt">1-based attempt number for this event (prior failures + 1), surfaced in the logs so a struggling event is visible without correlating lines.</param>
+    public async Task<bool> TryDeliverAsync(string eventType, string eventId, string body, int attempt = 1, CancellationToken ct = default)
     {
         if (!Enabled) return false;
         var sig = Convert.ToHexString(new HMACSHA256(_secret).ComputeHash(Encoding.UTF8.GetBytes(body))).ToLowerInvariant();
@@ -44,10 +45,10 @@ public sealed class WebhookDispatcher
             using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             if (resp.IsSuccessStatusCode)
             {
-                _log.LogInformation("Webhook DELIVERED {Type} id={Id} status={Status}", eventType, eventId, (int)resp.StatusCode);
+                _log.LogInformation("Webhook DELIVERED {Type} id={Id} status={Status} attempt={Attempt}", eventType, eventId, (int)resp.StatusCode, attempt);
                 return true;
             }
-            _log.LogWarning("Webhook {Type} id={Id} rejected status={Status}", eventType, eventId, (int)resp.StatusCode);
+            _log.LogWarning("Webhook {Type} id={Id} rejected status={Status} attempt={Attempt}", eventType, eventId, (int)resp.StatusCode, attempt);
             return false;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -56,12 +57,12 @@ public sealed class WebhookDispatcher
             // token is HttpClient's internal timeout, NOT our ct. That is a retryable
             // delivery failure, not shutdown — must NOT escape (the pump treats an
             // escaping OCE as shutdown and would stop delivering ALL future events).
-            _log.LogWarning("Webhook {Type} id={Id} timed out; will retry next cycle", eventType, eventId);
+            _log.LogWarning("Webhook {Type} id={Id} timed out; will retry next cycle attempt={Attempt}", eventType, eventId, attempt);
             return false;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _log.LogWarning(ex, "Webhook {Type} id={Id} failed to send", eventType, eventId);
+            _log.LogWarning(ex, "Webhook {Type} id={Id} failed to send attempt={Attempt}", eventType, eventId, attempt);
             return false;
         }
     }

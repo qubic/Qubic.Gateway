@@ -154,4 +154,6 @@ public sealed class JsonFileStateStore : IStateStore
         => WithLock<IReadOnlyList<OutboxEvent>>(() => _root.Outbox.Values.Where(e => !e.Delivered).OrderBy(e => e.CreatedUtc).Select(e => e.Clone()).ToList());
     public Task MarkOutboxDeliveredAsync(string id, CancellationToken ct)
         => Mutate(() => { if (_root.Outbox.TryGetValue(id, out var e)) { e.Delivered = true; e.DeliveredUtc = DateTime.UtcNow; } });
+    public Task IncrementOutboxAttemptsAsync(string id, CancellationToken ct)
+        => Mutate(() => { if (_root.Outbox.TryGetValue(id, out var e) && !e.Delivered) e.Attempts++; });
 }

@@ -67,4 +67,12 @@ public interface IStateStore
     Task<IReadOnlyList<OutboxEvent>> GetUndeliveredOutboxAsync(CancellationToken ct);
     /// <summary>Mark an event delivered so the pump stops retrying it.</summary>
     Task MarkOutboxDeliveredAsync(string id, CancellationToken ct);
+
+    /// <summary>
+    /// Record one FAILED delivery attempt for an event (increments
+    /// <see cref="OutboxEvent.Attempts"/>). Called by the delivery pump each time a webhook
+    /// POST fails and the event is left for retry, so operators can see how many times an
+    /// event has struggled during an outage. A no-op if the id is unknown or already delivered.
+    /// </summary>
+    Task IncrementOutboxAttemptsAsync(string id, CancellationToken ct);
 }

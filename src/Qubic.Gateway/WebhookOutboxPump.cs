@@ -64,9 +64,12 @@ public sealed class WebhookOutboxPump : IHostedService
                         await _store.MarkOutboxDeliveredAsync(e.Id, ct).ConfigureAwait(false);
                         continue;
                     }
-                    var ok = await _webhooks.TryDeliverAsync(e.Type, e.Id, e.PayloadJson, ct).ConfigureAwait(false);
+                    // e.Attempts counts prior FAILURES, so this delivery is attempt #(Attempts + 1).
+                    var ok = await _webhooks.TryDeliverAsync(e.Type, e.Id, e.PayloadJson, e.Attempts + 1, ct).ConfigureAwait(false);
                     if (ok) await _store.MarkOutboxDeliveredAsync(e.Id, ct).ConfigureAwait(false);
-                    // else: left undelivered; retried next cycle (durable backoff).
+                    // else: record the failed attempt and leave it undelivered; retried next
+                    // cycle (durable backoff). The counter lets operators see a struggling event.
+                    else await _store.IncrementOutboxAttemptsAsync(e.Id, ct).ConfigureAwait(false);
                 }
             }
             // Break ONLY when OUR worker token is cancelled (real shutdown). An OCE whose
