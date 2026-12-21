@@ -398,7 +398,13 @@ static async Task RunSweepJobAsync(GatewayEngine engine, IStateStore store, Swee
         job.FinalHash = result.FinalHash;
         job.FinalTargetTick = result.FinalTargetTick;
         job.Resends = result.Resends;
-        if (result.State == TxState.Confirmed) job.State = SweepState.Completed;
+        if (result.State == TxState.Confirmed)
+        {
+            job.State = SweepState.Completed;
+            // Link the sweep back to the credited deposits it moved so GET /v1/deposits
+            // reports their SweepTxHash and Swept state instead of a stale Credited/null (issue #9).
+            await SweepDepositLinker.LinkCompletedSweepAsync(store, addr.Identity.Identity, job.FinalHash, CancellationToken.None);
+        }
         else { job.State = SweepState.Failed; job.Error = $"sweep ended in state {result.State}"; }
     }
     catch (Exception ex)

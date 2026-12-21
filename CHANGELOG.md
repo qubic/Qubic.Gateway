@@ -12,7 +12,15 @@ handled a throttled source both made the degradation worse than necessary.
 
 Not yet released — more 0.0.3 changes may land before it ships.
 
-### Fixed — reported issues (#2–#8, external mainnet testing)
+### Fixed — reported issues (#2–#9, external mainnet testing)
+- **#9 (Med): a completed sweep never linked back to the deposits it moved.** A sweep's outcome
+  was recorded only on the `SweepRecord`; the deposits that funded the swept balance kept
+  `state: Credited` / `sweepTxHash: null`, so `GET /v1/deposits` gave no way to tell a credit still
+  sitting on a deposit address from one already moved to the hot wallet. On a confirmed sweep the
+  gateway now stamps the sweep's final tx hash onto every `Credited` deposit of that address and
+  advances them to `Swept` (`SweepDepositLinker`). A different address's deposits are left untouched,
+  and an already-`Swept` record is never relabelled by a later sweep.
+
 - **#4 (Critical): default config never credited deposits.** `BobChainSource` read transfers via
   the typed `GetTransfersAsync`, whose params the public Bobs (1.5.x) reject, so no Bob ever
   returned transfer details and every deposit stuck at `Seen`. The gateway now reads
