@@ -144,4 +144,25 @@ public class AuthoritativeModeTests
         var cfg = new GatewayConfig { RpcUrl = "x", BobUrls = new[] { "a" }, AuthoritativeUrl = "https://my.bob", AuthoritativeFallback = AuthoritativeFallbackMode.Wait };
         Assert.Contains(cfg.SafetyWarnings(), w => w.Contains("AUTHORITATIVE MODE"));
     }
+
+    // ---- H1: /health readiness must key off InAgreement, not LiveSources >= MinAgreeingSources
+    [Fact]
+    public async Task Healthy_authoritative_is_in_agreement_even_though_LiveSources_is_below_the_configured_quorum()
+    {
+        var auth = new FakeSource(SourceKind.Bob, "auth") { Tick = 1000 };
+        var pub1 = new FakeSource(SourceKind.Rpc, "pub1") { Tick = 1000 };
+        var pub2 = new FakeSource(SourceKind.Bob, "pub2") { Tick = 1000 };
+        var cfg = Cfg(minSources: 2);   // the default quorum
+        var v = new MultiSourceVerifier(new IChainSource[] { auth, pub1, pub2 }, cfg, authoritative: auth);
+
+        var tick = await v.GetTickAsync(default);
+
+        // The crux of H1: a healthy 1-of-1 authoritative decision agrees, but only ONE source is
+        // consulted — so a /health check of `LiveSources >= MinAgreeingSources` (1 >= 2) would peg
+        // it at 503 forever. Readiness must be `InAgreement`, which already honors the effective
+        // (gate-resolved) threshold.
+        Assert.True(tick.InAgreement);
+        Assert.Equal(1, tick.LiveSources);
+        Assert.True(tick.LiveSources < cfg.MinAgreeingSources);
+    }
 }

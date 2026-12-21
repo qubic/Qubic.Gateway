@@ -30,6 +30,22 @@ public sealed class GatewayEngine : IAsyncDisposable
     private readonly List<PeerBroadcaster> _peerBroadcasters = new();
     private readonly ILogger<GatewayEngine> _log;
 
+    // Per-address sweep mutual exclusion (M2). A sweep sends the FULL verified balance of an
+    // address, so two concurrent sweeps of the SAME address would both verify the still-full
+    // balance and both broadcast a drain — duplicate sends (money stays safe: identical transfers
+    // dedupe and a second drain fails on the emptied balance, but job states over-report). Each
+    // sweep submitter has its own deconflicter, so the withdrawal-style collision guard never sees
+    // the pair. TryBeginSweep atomically claims an address; EndSweep releases it in the job's
+    // finally. The set is in-process only — safe across restarts because RecoverInterruptedSweeps
+    // marks any job that outlived its task as Interrupted, so no stale claim can persist.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _activeSweeps = new();
+
+    /// <summary>Atomically claim an address for sweeping. Returns false if a sweep of that address is already in flight.</summary>
+    public bool TryBeginSweep(string fromIdentity) => _activeSweeps.TryAdd(fromIdentity, 0);
+
+    /// <summary>Release an address claimed by <see cref="TryBeginSweep"/> (call in the job's finally).</summary>
+    public void EndSweep(string fromIdentity) => _activeSweeps.TryRemove(fromIdentity, out _);
+
     /// <summary>Canonical form of an endpoint URL for duplicate detection: scheme+host+port+path,
     /// lower-cased, without a trailing slash. Falls back to the trimmed/lowered raw string if unparseable.</summary>
     internal static string NormalizeEndpoint(string url)

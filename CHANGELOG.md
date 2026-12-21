@@ -2,7 +2,54 @@
 
 All notable changes to Qubic.Gateway are documented here.
 
-## [Unreleased] — 0.0.3 (in progress)
+## [Unreleased] — 0.0.4 (in progress)
+
+Follow-up fixes after the 0.0.3 Docker release: a deposit/sweep bookkeeping gap found in
+external mainnet testing (#9), issues raised by an external code review of the `dev` branch
+(a `/health` restart loop, config-validation and sweep-concurrency gaps), and an internal-audit
+cleanup. No release yet.
+
+### Fixed — reported issue (#9, external mainnet testing)
+- **#9 (Med): a completed sweep never linked back to the deposits it moved.** A sweep's outcome
+  was recorded only on the `SweepRecord`; the deposits that funded the swept balance kept
+  `state: Credited` / `sweepTxHash: null`, so `GET /v1/deposits` gave no way to tell a credit still
+  sitting on a deposit address from one already moved to the hot wallet. On a confirmed sweep the
+  gateway now stamps the sweep's final tx hash onto every `Credited` deposit of that address and
+  advances them to `Swept` (`SweepDepositLinker`). Linking is gated by the on-chain tick the swept
+  balance was read as-of, so a deposit that arrives while the sweep is in flight (and was not part
+  of the swept amount) correctly stays `Credited`. A different address's deposits are left untouched,
+  and an already-`Swept` record is never relabelled by a later sweep.
+
+### Fixed — external code review (dev branch)
+- **H1 (High): `/health` returned 503 forever in authoritative mode → container restart loop.**
+  The readiness check required `LiveSources >= QG_MIN_SOURCES`, but a healthy pure-authoritative
+  decision consults a single source (`LiveSources = 1`), so with the default `QG_MIN_SOURCES=2`
+  `/health` was pegged at 503 — and the compose healthcheck would restart a perfectly healthy
+  deployment. Readiness now keys off `InAgreement`, which already honours the *effective*
+  (gate-resolved) threshold: `MinAgreeingSources` in quorum mode, `1` in pure-authoritative mode.
+  The `/health` `policy` field now also reflects authoritative mode instead of always showing the
+  configured quorum.
+- **M1 (Med): `Validate()` could pass a quorum the engine can never meet.** It counted raw entries
+  (`1 + BobUrls.Count`) while the engine de-duplicates Bob endpoints against each other *and against
+  the RPC URL*. A config such as `QG_BOB_URL=<the RPC URL>` with the default `2-of-N` passed
+  validation yet left one real source → tick agreement never holds → silent brick. `Validate()` now
+  counts the distinct, post-dedup source set (shared `NormalizeEndpoint`).
+- **M2 (Med): concurrent sweeps of one address re-drained the balance.** Each `POST /v1/sweeps`
+  built its own submitter/deconflicter, so two sweeps of the same deposit address both verified the
+  full balance and both broadcast a drain. Funds stayed safe (identical transfers dedupe; a second
+  drain fails on the emptied balance) but duplicate sends were issued and job states could
+  over-report. The gateway now permits one in-flight sweep per address (an atomic per-address
+  claim), rejecting a concurrent second with **409 Conflict**.
+- **M3 (Med): sweep→deposit linking could mark not-yet-swept deposits `Swept`** (follow-up to #9) —
+  now gated by the swept balance's as-of tick (see the #9 entry).
+
+### Fixed — internal audit (dead property OutboxEvent.Attempts)
+- **`OutboxEvent.Attempts` was a counter nothing ever advanced.** The webhook pump now records each
+  failed delivery (`IStateStore.IncrementOutboxAttemptsAsync`, a no-op once delivered). Every webhook
+  delivery log line (delivered / rejected / timed-out / failed) now carries `attempt=N`, so a
+  struggling event is visible without correlating across lines.
+
+## [0.0.3] — 2026-12-21
 
 Robustness work prompted by a 22-hour epoch-transition stress run, during which a
 shared RPC (`rpc.qubic.org`) was HTTP-429 rate-limited for long stretches. The
@@ -10,16 +57,7 @@ gateway stayed fund-safe throughout (zero double-pays, every failure was a corre
 "sources not in agreement" refusal), but the load it put on RPC and the way it
 handled a throttled source both made the degradation worse than necessary.
 
-Not yet released — more 0.0.3 changes may land before it ships.
-
-### Fixed — reported issues (#2–#9, external mainnet testing)
-- **#9 (Med): a completed sweep never linked back to the deposits it moved.** A sweep's outcome
-  was recorded only on the `SweepRecord`; the deposits that funded the swept balance kept
-  `state: Credited` / `sweepTxHash: null`, so `GET /v1/deposits` gave no way to tell a credit still
-  sitting on a deposit address from one already moved to the hot wallet. On a confirmed sweep the
-  gateway now stamps the sweep's final tx hash onto every `Credited` deposit of that address and
-  advances them to `Swept` (`SweepDepositLinker`). A different address's deposits are left untouched,
-  and an already-`Swept` record is never relabelled by a later sweep.
+### Fixed — reported issues (#2–#8, external mainnet testing)
 
 - **#4 (Critical): default config never credited deposits.** `BobChainSource` read transfers via
   the typed `GetTransfersAsync`, whose params the public Bobs (1.5.x) reject, so no Bob ever
@@ -62,11 +100,6 @@ Not yet released — more 0.0.3 changes may land before it ships.
   transfer-stream position (ordering, `Advance`, `ToResumeOptions`, `Int64` round-trip) — so the
   subscription resume logic lives in the library rather than the gateway (#8.4); a legacy bare-logId
   cursor still resumes unchanged.
-
-### Fixed dead property OutboxEvent.Attempts
-- **`OutboxEvent.Attempts` was a counter nothing ever advanced.** The webhook pump now records each failed.
-  Every webhook delivery log line (delivered / rejected / timed-out / failed) now carries
-  `attempt=N`, so a struggling event is visible without correlating across lines.
 
 ### Fixed — audit log silently not written
 - **The rolling audit file (`QG_LOG_FILE`) wrote nothing in production.** On a live

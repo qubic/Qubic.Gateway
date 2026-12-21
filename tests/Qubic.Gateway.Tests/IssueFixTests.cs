@@ -237,10 +237,10 @@ public class IssueFixTests
 
     // ---------- #9: a completed sweep links back to the deposits it moved ----
 
-    private static DepositRecord Credited(string user, string identity, string txHash, long amount) => new()
+    private static DepositRecord Credited(string user, string identity, string txHash, long amount, uint tick = 1) => new()
     {
         TxHash = txHash, UserId = user, Identity = identity, Amount = amount,
-        Tick = 1, State = DepositState.Credited, CreditedUtc = DateTime.UtcNow,
+        Tick = tick, State = DepositState.Credited, CreditedUtc = DateTime.UtcNow,
     };
 
     [Fact]
@@ -248,10 +248,10 @@ public class IssueFixTests
     {
         var store = new InMemoryStateStore();
         const string id = "ZVIUJTJPWPOIQGJDCDFIANVGYLACCTNFXGLCNBVJFCKZQWBNMDDCOJSERLJE";
-        await store.UpsertDepositAsync(Credited("u1", id, "hashA", 1000), default);
-        await store.UpsertDepositAsync(Credited("u1", id, "hashB", 250), default);
+        await store.UpsertDepositAsync(Credited("u1", id, "hashA", 1000, tick: 50), default);
+        await store.UpsertDepositAsync(Credited("u1", id, "hashB", 250, tick: 90), default);
 
-        var n = await SweepDepositLinker.LinkCompletedSweepAsync(store, id, "sweephash", default);
+        var n = await SweepDepositLinker.LinkCompletedSweepAsync(store, id, "sweephash", sweptAsOfTick: 100, default);
 
         Assert.Equal(2, n);
         foreach (var d in await store.GetDepositsAsync(default))
@@ -262,15 +262,46 @@ public class IssueFixTests
     }
 
     [Fact]
+    public async Task A_deposit_that_arrived_after_the_swept_balance_was_read_stays_Credited()
+    {
+        // M3: the swept amount was fixed at the as-of tick; a deposit that settled later was not
+        // part of it and must NOT be reported as moved to the hot wallet.
+        var store = new InMemoryStateStore();
+        const string id = "ZVIUJTJPWPOIQGJDCDFIANVGYLACCTNFXGLCNBVJFCKZQWBNMDDCOJSERLJE";
+        await store.UpsertDepositAsync(Credited("u1", id, "early", 1000, tick: 90), default);
+        await store.UpsertDepositAsync(Credited("u1", id, "late", 500, tick: 150), default);   // arrived mid-sweep
+
+        var n = await SweepDepositLinker.LinkCompletedSweepAsync(store, id, "sweephash", sweptAsOfTick: 100, default);
+
+        Assert.Equal(1, n);
+        var all = await store.GetDepositsAsync(default);
+        Assert.Equal(DepositState.Swept, all.Single(d => d.TxHash == "early").State);
+        var late = all.Single(d => d.TxHash == "late");
+        Assert.Equal(DepositState.Credited, late.State);   // still on the deposit address
+        Assert.Null(late.SweepTxHash);
+    }
+
+    [Fact]
+    public async Task An_unknown_asof_tick_links_nothing_the_safe_direction()
+    {
+        var store = new InMemoryStateStore();
+        const string id = "ZVIUJTJPWPOIQGJDCDFIANVGYLACCTNFXGLCNBVJFCKZQWBNMDDCOJSERLJE";
+        await store.UpsertDepositAsync(Credited("u1", id, "hashA", 1000, tick: 50), default);
+
+        Assert.Equal(0, await SweepDepositLinker.LinkCompletedSweepAsync(store, id, "sweephash", sweptAsOfTick: 0, default));
+        Assert.Equal(DepositState.Credited, (await store.GetDepositsAsync(default)).Single().State);
+    }
+
+    [Fact]
     public async Task A_sweep_only_touches_its_own_addresss_deposits()
     {
         var store = new InMemoryStateStore();
         const string swept = "ZVIUJTJPWPOIQGJDCDFIANVGYLACCTNFXGLCNBVJFCKZQWBNMDDCOJSERLJE";
         const string other = "ZSSQQQIUMYQNKEJQERZKQYPAMVXCRCDFRPPPXJVANFZKSFNDEEOCEGIFKIFL";
-        await store.UpsertDepositAsync(Credited("u1", swept, "hashA", 1000), default);
-        await store.UpsertDepositAsync(Credited("u2", other, "hashB", 1500), default);
+        await store.UpsertDepositAsync(Credited("u1", swept, "hashA", 1000, tick: 50), default);
+        await store.UpsertDepositAsync(Credited("u2", other, "hashB", 1500, tick: 50), default);
 
-        await SweepDepositLinker.LinkCompletedSweepAsync(store, swept, "sweephash", default);
+        await SweepDepositLinker.LinkCompletedSweepAsync(store, swept, "sweephash", sweptAsOfTick: 100, default);
 
         var all = await store.GetDepositsAsync(default);
         Assert.Equal(DepositState.Swept, all.Single(d => d.Identity == swept).State);
@@ -284,9 +315,9 @@ public class IssueFixTests
     {
         var store = new InMemoryStateStore();
         const string id = "ZVIUJTJPWPOIQGJDCDFIANVGYLACCTNFXGLCNBVJFCKZQWBNMDDCOJSERLJE";
-        await store.UpsertDepositAsync(Credited("u1", id, "hashA", 1000), default);
+        await store.UpsertDepositAsync(Credited("u1", id, "hashA", 1000, tick: 50), default);
 
-        Assert.Equal(0, await SweepDepositLinker.LinkCompletedSweepAsync(store, id, null, default));
+        Assert.Equal(0, await SweepDepositLinker.LinkCompletedSweepAsync(store, id, null, sweptAsOfTick: 100, default));
         Assert.Equal(DepositState.Credited, (await store.GetDepositsAsync(default)).Single().State);
     }
 
@@ -295,13 +326,13 @@ public class IssueFixTests
     {
         var store = new InMemoryStateStore();
         const string id = "ZVIUJTJPWPOIQGJDCDFIANVGYLACCTNFXGLCNBVJFCKZQWBNMDDCOJSERLJE";
-        var already = Credited("u1", id, "hashA", 1000);
+        var already = Credited("u1", id, "hashA", 1000, tick: 50);
         already.State = DepositState.Swept;
         already.SweepTxHash = "firstsweep";
         await store.UpsertDepositAsync(already, default);
 
         // A later sweep of the same address (e.g. new funds) must not relabel the old record.
-        Assert.Equal(0, await SweepDepositLinker.LinkCompletedSweepAsync(store, id, "secondsweep", default));
+        Assert.Equal(0, await SweepDepositLinker.LinkCompletedSweepAsync(store, id, "secondsweep", sweptAsOfTick: 100, default));
         Assert.Equal("firstsweep", (await store.GetDepositsAsync(default)).Single().SweepTxHash);
     }
 }

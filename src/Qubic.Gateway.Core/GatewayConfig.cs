@@ -211,11 +211,20 @@ public sealed class GatewayConfig
         if (TickOffset < MinSafeOffset) throw new ArgumentException($"TickOffset must be >= {MinSafeOffset} (closer ticks never land in time).");
         if (AutoMinOffset < MinSafeOffset) throw new ArgumentException($"AutoMinOffset must be >= {MinSafeOffset}.");
         if (AutoMaxOffset < AutoMinOffset) throw new ArgumentException("AutoMaxOffset must be >= AutoMinOffset.");
-        var sources = 1 + BobUrls.Count;
-        if (MinAgreeingSources > sources)
-            throw new ArgumentException($"MinAgreeingSources ({MinAgreeingSources}) exceeds configured sources ({sources}). Add a Bob URL or lower the policy.");
         if (AuthoritativeEnabled && !Uri.TryCreate(AuthoritativeUrl, UriKind.Absolute, out _))
             throw new ArgumentException($"AuthoritativeUrl must be an absolute URL (got '{AuthoritativeUrl}').");
+        // Count DISTINCT sources the way the engine actually builds them: blanks dropped and
+        // endpoints de-duplicated (Bobs against each other AND against the RPC URL, plus the
+        // authoritative URL). Counting raw entries (1 + BobUrls.Count) would let a config like
+        // QG_BOB_URL=<the RPC URL> pass validation with a quorum it can never meet — the engine
+        // collapses it to one real source, so tick agreement never holds and the gateway bricks
+        // silently (fail-safe, but bricked). Validate against the post-dedup count instead.
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { GatewayEngine.NormalizeEndpoint(RpcUrl) };
+        foreach (var bob in BobUrls.Where(u => !string.IsNullOrWhiteSpace(u))) seen.Add(GatewayEngine.NormalizeEndpoint(bob));
+        if (AuthoritativeEnabled) seen.Add(GatewayEngine.NormalizeEndpoint(AuthoritativeUrl!));
+        var sources = seen.Count;
+        if (MinAgreeingSources > sources)
+            throw new ArgumentException($"MinAgreeingSources ({MinAgreeingSources}) exceeds distinct verification sources ({sources}) after de-duplication. Add a DISTINCT Bob URL or lower the policy.");
     }
 
     /// <summary>

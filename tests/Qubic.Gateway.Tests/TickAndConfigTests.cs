@@ -58,4 +58,38 @@ public class TickAndConfigTests
         var cfg = new GatewayConfig { RpcUrl = "x", BobUrls = new[] { "a", "b" }, MinAgreeingSources = 2, TickOffset = 8 };
         cfg.Validate(); // no throw
     }
+
+    // M1: Validate must count sources the way the engine builds them (post-dedup). A Bob URL
+    // equal to the RPC URL, or a repeated Bob, must not inflate the count past a reachable quorum.
+    [Fact]
+    public void Validate_rejects_a_quorum_unreachable_after_dedup()
+    {
+        // Bob == RPC endpoint → 1 distinct source, but MinAgreeingSources=2. Raw count (1+1=2)
+        // would have passed; the engine collapses it to 1 and the quorum could never be met.
+        var cfg = new GatewayConfig
+        {
+            RpcUrl = "https://rpc.qubic.org", BobUrls = new[] { "https://rpc.qubic.org/" },
+            MinAgreeingSources = 2, TickOffset = 8
+        };
+        Assert.Throws<ArgumentException>(() => cfg.Validate());
+    }
+
+    [Fact]
+    public void Validate_counts_distinct_sources_after_dedup()
+    {
+        // Same Bob listed twice → only 2 distinct sources (RPC + one Bob); 2-of-2 is reachable.
+        var cfg = new GatewayConfig
+        {
+            RpcUrl = "https://rpc.qubic.org", BobUrls = new[] { "https://bob.example/qubic", "https://bob.example/qubic/" },
+            MinAgreeingSources = 2, TickOffset = 8
+        };
+        cfg.Validate(); // no throw: distinct = { rpc, bob } = 2
+        // …but 3-of-{2 distinct} is not reachable.
+        var tooStrict = new GatewayConfig
+        {
+            RpcUrl = "https://rpc.qubic.org", BobUrls = new[] { "https://bob.example/qubic", "https://bob.example/qubic/" },
+            MinAgreeingSources = 3, TickOffset = 8
+        };
+        Assert.Throws<ArgumentException>(() => tooStrict.Validate());
+    }
 }

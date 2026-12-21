@@ -193,6 +193,21 @@ public class ReviewRoundTests
         Assert.NotNull((await store.GetSweepAsync("run", default))!.ResolvedUtc);
     }
 
+    // M2: one sweep per address at a time (duplicate concurrent sweeps re-drain the balance).
+    [Fact]
+    public void A_second_sweep_of_the_same_address_is_rejected_until_the_first_releases()
+    {
+        var cfg = new GatewayConfig { RpcUrl = "https://rpc.qubic.org", BobUrls = Array.Empty<string>(), MinAgreeingSources = 1 };
+        var engine = new GatewayEngine(cfg, new DisabledSigner(), new InMemoryStateStore());
+
+        Assert.True(engine.TryBeginSweep("ADDR_A"));    // first claim wins
+        Assert.False(engine.TryBeginSweep("ADDR_A"));   // concurrent second is blocked
+        Assert.True(engine.TryBeginSweep("ADDR_B"));    // a DIFFERENT address is unaffected
+
+        engine.EndSweep("ADDR_A");
+        Assert.True(engine.TryBeginSweep("ADDR_A"));     // released → a fresh sweep may begin
+    }
+
     [Fact]
     public async Task Rpc_narrow_range_reads_per_tick_not_via_the_rejected_history_query()
     {

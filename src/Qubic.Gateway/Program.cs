@@ -222,7 +222,13 @@ try
         // readiness on discovery being up (≥1 stream subscribed) as a separate dimension.
         var discoveryHealthy = engine.Deposits.IsDiscoveryHealthy();
 
-        var chainOk = c.InAgreement && c.LiveSources >= gwConfig.MinAgreeingSources;
+        // InAgreement already means "enough sources agreed per the EFFECTIVE policy": the
+        // verifier's authority gate resolves the threshold (quorum MinAgreeingSources, or 1
+        // in pure-authoritative mode), so bestCount>=threshold is the readiness condition.
+        // A separate `LiveSources >= MinAgreeingSources` clause would be redundant in quorum
+        // mode (InAgreement implies it) and WRONG in authoritative mode, where a healthy
+        // 1-of-1 decision reports LiveSources=1 < the default 2 and would peg /health at 503.
+        var chainOk = c.InAgreement;
         var healthy = chainOk && monitorProgressing && discoveryHealthy;
         return Results.Json(new
         {
@@ -239,7 +245,9 @@ try
                 ageSeconds = Math.Round(monitorAgeSec, 1)
             },
             sources = c.Readings.Select(r => new { source = r.Name, kind = r.Source.ToString(), live = r.Live, tick = r.Tick, error = r.Error }),
-            policy = $"{gwConfig.MinAgreeingSources}-of-{engine.Sources.Count}"
+            policy = gwConfig.AuthoritativeEnabled
+                ? $"authoritative (1 source when healthy, else {gwConfig.MinAgreeingSources}-of-{engine.Sources.Count})"
+                : $"{gwConfig.MinAgreeingSources}-of-{engine.Sources.Count}"
         }, statusCode: healthy ? 200 : 503);
     });
 
@@ -278,6 +286,11 @@ try
             return Results.Problem("sweeps disabled (need deposit addresses + a signer)", statusCode: 503);
         if (InputLimits.ValidateUserId(req.UserId) is { } err) return Results.BadRequest(new { error = err });
         var addr = await engine.Addresses.DeriveAsync(req.UserId, ct);
+        // One sweep per address at a time (M2): a sweep drains the whole balance, so a concurrent
+        // second sweep of the same address would redundantly re-drain. Claim the address now; the
+        // job's finally releases it. Reject (409) rather than queue a doomed duplicate.
+        if (!engine.TryBeginSweep(addr.Identity.Identity))
+            return Results.Conflict(new { error = "a sweep for this address is already in progress", userId = req.UserId, identity = addr.Identity.Identity });
         var job = new SweepRecord
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -286,7 +299,8 @@ try
             ToIdentity = engine.HotWallet.Identity,
             State = SweepState.Queued
         };
-        await store.UpsertSweepAsync(job, CancellationToken.None);
+        try { await store.UpsertSweepAsync(job, CancellationToken.None); }
+        catch { engine.EndSweep(addr.Identity.Identity); throw; }   // never leak the claim if we can't enqueue
         _ = Task.Run(() => RunSweepJobAsync(engine, store, job, addr, app.Logger));
         return Results.Accepted($"/v1/sweeps/{job.Id}",
             new { id = job.Id, userId = req.UserId, from = addr.Identity.Identity, to = job.ToIdentity, status = "queued" });
@@ -368,6 +382,12 @@ static async Task RunSweepJobAsync(GatewayEngine engine, IStateStore store, Swee
         job.State = SweepState.Running;
         await store.UpsertSweepAsync(job, CancellationToken.None);
 
+        // Capture the tick the swept balance is read as-of — BEFORE the balance read, so it is a
+        // conservative lower bound. Completed-sweep linking (issue M3) stamps only deposits that
+        // settled at or before this tick, never ones that arrive while the sweep is in flight.
+        var asOf = await engine.Verifier.GetTickAsync(CancellationToken.None);
+        uint sweptAsOfTick = asOf.InAgreement ? asOf.AgreedTick : 0u;
+
         var bal = await engine.Verifier.VerifyBalanceAsync(addr.Identity, CancellationToken.None);
         switch (SweepPreflightClassifier.Classify(bal.Accepted, bal.Amount))
         {
@@ -403,7 +423,7 @@ static async Task RunSweepJobAsync(GatewayEngine engine, IStateStore store, Swee
             job.State = SweepState.Completed;
             // Link the sweep back to the credited deposits it moved so GET /v1/deposits
             // reports their SweepTxHash and Swept state instead of a stale Credited/null (issue #9).
-            await SweepDepositLinker.LinkCompletedSweepAsync(store, addr.Identity.Identity, job.FinalHash, CancellationToken.None);
+            await SweepDepositLinker.LinkCompletedSweepAsync(store, addr.Identity.Identity, job.FinalHash, sweptAsOfTick, CancellationToken.None);
         }
         else { job.State = SweepState.Failed; job.Error = $"sweep ended in state {result.State}"; }
     }
@@ -415,6 +435,7 @@ static async Task RunSweepJobAsync(GatewayEngine engine, IStateStore store, Swee
     }
     finally
     {
+        engine.EndSweep(addr.Identity.Identity);   // release the per-address claim (M2)
         job.ResolvedUtc = DateTime.UtcNow;
         try { await store.UpsertSweepAsync(job, CancellationToken.None); } catch { /* best-effort final persist */ }
     }
