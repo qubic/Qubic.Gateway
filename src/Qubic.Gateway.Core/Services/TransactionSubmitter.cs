@@ -103,7 +103,9 @@ public sealed class TransactionSubmitter
         var hashes = new List<string>();
         for (int attempt = startAttempt; ; attempt++)
         {
-            var baseTarget = await _tick.NextTargetTickAsync(ct).ConfigureAwait(false);
+            // Wait through a transient "sources not in agreement" rather than letting it finalize
+            // a not-yet-signed withdrawal as Failed (issue #5). Applies to every attempt/resend.
+            var baseTarget = await _tick.NextTargetTickWaitingAsync(ct, _cfg.TrackPollInterval).ConfigureAwait(false);
             // Reserve a unique (dest, amount, tick): if another in-flight transfer
             // already targets this tuple, bump to the next free tick so the two
             // never become byte-identical (and get deduped to one) on-chain. Held

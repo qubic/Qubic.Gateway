@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Qubic.Core.Entities;
 
 namespace Qubic.Gateway.Core;
@@ -35,13 +37,15 @@ public sealed class MultiSourceVerifier
     // authority gate below. Null = normal multi-source quorum.
     private readonly IChainSource? _authoritative;
     private readonly IReadOnlyList<IChainSource> _authoritativeOnly;
+    private readonly ILogger _log;
 
-    public MultiSourceVerifier(IReadOnlyList<IChainSource> sources, GatewayConfig cfg, IChainSource? authoritative = null)
+    public MultiSourceVerifier(IReadOnlyList<IChainSource> sources, GatewayConfig cfg, IChainSource? authoritative = null, ILogger? log = null)
     {
         _sources = sources;
         _cfg = cfg;
         _authoritative = authoritative;
         _authoritativeOnly = authoritative is null ? Array.Empty<IChainSource>() : new[] { authoritative };
+        _log = log ?? NullLogger.Instance;
     }
 
     public IReadOnlyList<IChainSource> Sources => _sources;
@@ -198,11 +202,19 @@ public sealed class MultiSourceVerifier
 
         int confirmed = live.Count(r => r.State == TxState.Confirmed);
         int failed = live.Count(r => r.State == TxState.Failed);
+        bool confirmedQuorum = confirmed >= threshold;
+        bool failedQuorum = failed >= threshold;
 
-        if (confirmed >= threshold)
-            return new TxVerdict(TxState.Confirmed, confirmed, live.Length, true, readings);
-        if (failed >= threshold)
-            return new TxVerdict(TxState.Failed, failed, live.Length, true, readings);
+        // CONFLICT: both terminal verdicts reach the threshold at once (only possible with >= 2*threshold
+        // sources). The sources disagree on a FINAL outcome — never resolve it to one of them (#3); report
+        // indeterminate so the caller waits/retries rather than trusting a coin-flip.
+        if (confirmedQuorum && failedQuorum)
+        {
+            _log.LogError("Conflicting terminal verdicts for tx {Hash}: {Confirmed} sources Confirmed vs {Failed} Failed — treating as INDETERMINATE", txHash, confirmed, failed);
+            return new TxVerdict(TxState.Pending, Math.Max(confirmed, failed), live.Length, false, readings);
+        }
+        if (confirmedQuorum) return new TxVerdict(TxState.Confirmed, confirmed, live.Length, true, readings);
+        if (failedQuorum) return new TxVerdict(TxState.Failed, failed, live.Length, true, readings);
 
         // No quorum yet → still pending from the gateway's point of view.
         return new TxVerdict(TxState.Pending, Math.Max(confirmed, failed), live.Length, false, readings);
@@ -325,9 +337,21 @@ public sealed class MultiSourceVerifier
         var live = readings.Where(r => r.Live).ToArray();
         if (live.Length == 0) return new BalanceVerdict(0, 0, 0, false, readings);
 
-        // Group identical balances; the largest agreeing group wins.
-        var group = live.GroupBy(r => r.Amount).OrderByDescending(g => g.Count()).First();
-        var accepted = group.Count() >= threshold;
-        return new BalanceVerdict(group.Key, group.Count(), live.Length, accepted, readings);
+        // Group identical balances. A balance is accepted only when EXACTLY ONE value reaches the
+        // threshold — if two different balances each have a quorum (a tie, possible with >= 2*threshold
+        // sources) the sources genuinely disagree, so it is not accepted rather than resolved by
+        // GroupBy order (#3).
+        var groups = live.GroupBy(r => r.Amount).Select(g => (amount: g.Key, count: g.Count())).ToList();
+        var meeting = groups.Where(g => g.count >= threshold).ToList();
+        var top = groups.OrderByDescending(g => g.count).First();
+        if (meeting.Count > 1)
+        {
+            _log.LogError("Conflicting balances for {Identity}: {Groups} — treating as unverifiable",
+                identity.Identity, string.Join(", ", meeting.Select(g => $"{g.amount}×{g.count}")));
+            return new BalanceVerdict(top.amount, top.count, live.Length, false, readings);
+        }
+        var accepted = meeting.Count == 1;
+        var winner = accepted ? meeting[0] : top;
+        return new BalanceVerdict(winner.amount, winner.count, live.Length, accepted, readings);
     }
 }

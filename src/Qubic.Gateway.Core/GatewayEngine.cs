@@ -95,7 +95,7 @@ public sealed class GatewayEngine : IAsyncDisposable
         }
         Sources = src;
 
-        Verifier = new MultiSourceVerifier(src, config, authoritative);
+        Verifier = new MultiSourceVerifier(src, config, authoritative, lf.CreateLogger<MultiSourceVerifier>());
         Tick = new TickProvider(Verifier, config, lf.CreateLogger<TickProvider>());
         Submitter = new TransactionSubmitter(Verifier, Tick, signer, config, lf.CreateLogger<TransactionSubmitter>());
         Withdrawals = new WithdrawalService(Submitter, store, config, lf.CreateLogger<WithdrawalService>());

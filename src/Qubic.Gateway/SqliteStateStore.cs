@@ -50,6 +50,16 @@ public sealed class SqliteStateStore : IStateStore, IDisposable
             CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, json TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS ix_outbox_undelivered ON outbox(delivered, created);
             """);
+        // MIGRATION (#7): deposits are now keyed by (tx hash, recipient) — composite key
+        // "<txHash>:<identity>". Rekey any legacy rows stored under the bare tx hash. Idempotent:
+        // a key that already contains ':' is left alone, so this is a no-op after the first run.
+        Exec("""
+            UPDATE deposits
+               SET tx_hash = tx_hash || ':' || json_extract(json,'$.Identity')
+             WHERE instr(tx_hash, ':') = 0
+               AND json_extract(json,'$.Identity') IS NOT NULL
+               AND json_extract(json,'$.Identity') <> '';
+            """);
     }
 
     private void Exec(string sql)
@@ -104,10 +114,12 @@ public sealed class SqliteStateStore : IStateStore, IDisposable
         return 0;
     });
 
+    // Deposits are keyed by the composite (tx hash, recipient) — DepositRecord.Key. GetDepositAsync
+    // takes a bare tx hash and resolves it to the (single) matching row by its hash prefix.
     public Task<DepositRecord?> GetDepositAsync(string h, CancellationToken ct)
-        => Locked(() => GetJson<DepositRecord>("SELECT json FROM deposits WHERE tx_hash=$k", h));
+        => Locked(() => GetJson<DepositRecord>("SELECT json FROM deposits WHERE tx_hash=$k OR tx_hash LIKE $k || ':%' LIMIT 1", h));
     public Task UpsertDepositAsync(DepositRecord r, CancellationToken ct)
-        => Locked(() => PutJson("deposits", "tx_hash", r.TxHash, r));
+        => Locked(() => PutJson("deposits", "tx_hash", r.Key, r));
     public Task<IReadOnlyList<DepositRecord>> GetDepositsAsync(CancellationToken ct)
         => Locked(() => AllJson<DepositRecord>("deposits"));
 
@@ -115,7 +127,7 @@ public sealed class SqliteStateStore : IStateStore, IDisposable
     {
         using var c = _db.CreateCommand();
         c.CommandText = "INSERT INTO deposits(tx_hash,json) VALUES($k,$j) ON CONFLICT(tx_hash) DO NOTHING";
-        c.Parameters.AddWithValue("$k", r.TxHash);
+        c.Parameters.AddWithValue("$k", r.Key);
         c.Parameters.AddWithValue("$j", JsonSerializer.Serialize(r, J));
         return c.ExecuteNonQuery() == 1; // 1 = inserted (new), 0 = already existed
     });
@@ -189,10 +201,10 @@ public sealed class SqliteStateStore : IStateStore, IDisposable
     {
         // Conditional on the COMMITTED state: only the first promote pass to find it
         // still Seen performs the credit (and returns true to fire the callback once).
-        var stored = GetJson<DepositRecord>("SELECT json FROM deposits WHERE tx_hash=$k", deposit.TxHash);
+        var stored = GetJson<DepositRecord>("SELECT json FROM deposits WHERE tx_hash=$k", deposit.Key);
         if (stored is null || stored.State != DepositState.Seen) return false;
         deposit.State = DepositState.Credited;   // the store performs the transition
-        CommitWithOutbox("deposits", "tx_hash", deposit.TxHash, deposit, e);
+        CommitWithOutbox("deposits", "tx_hash", deposit.Key, deposit, e);
         return true;
     });
 

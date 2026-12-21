@@ -98,14 +98,14 @@ public sealed class TickProvider
         {
             _log.LogError("Tick resolution failed: no live chain source. readings={Readings}",
                 string.Join(",", c.Readings.Select(r => $"{r.Name}:{(r.Live ? r.Tick.ToString() : "down")}")));
-            throw new InvalidOperationException("No live chain source to determine current tick.");
+            throw new TransientTickException("No live chain source to determine current tick.");
         }
         if (!c.InAgreement)
         {
             var detail = string.Join(", ", c.Readings.Where(r => r.Live).Select(r => $"{r.Name}={r.Tick}"));
             _log.LogWarning("Target-tick refused: sources not in agreement (tolerance {Tolerance}). sources={Sources}",
                 _cfg.TickAgreementTolerance, detail);
-            throw new InvalidOperationException($"Chain sources not in agreement on current tick (spread exceeds tolerance): {detail}");
+            throw new TransientTickException($"Chain sources not in agreement on current tick (spread exceeds tolerance): {detail}");
         }
 
         var (offset, mode) = PreviewOffset();
@@ -115,5 +115,26 @@ public sealed class TickProvider
         _log.LogInformation("Target tick {Target} chosen (head {Head} + offset {Offset}, {Mode}); live {Live}/{Total} sources agree",
             target, c.AgreedTick, offset, mode, c.LiveSources, _verifier.Sources.Count);
         return target;
+    }
+
+    /// <summary>
+    /// Resolve the next target tick, WAITING through a transient "sources not in agreement" (or
+    /// "no live source") instead of throwing it as an outcome (issue #5). A momentary disagreement
+    /// — common under load and across an epoch halt — must not finalize a not-yet-signed
+    /// withdrawal as Failed; the gateway waits for the chain to agree, the same way tracking waits
+    /// through a halt. Cancellation still stops it. Non-transient errors propagate unchanged.
+    /// </summary>
+    public async Task<uint> NextTargetTickWaitingAsync(CancellationToken ct, TimeSpan retryDelay)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { return await NextTargetTickAsync(ct).ConfigureAwait(false); }
+            catch (TransientTickException ex)
+            {
+                _log.LogInformation("Target-tick selection waiting for sources to agree ({Reason}); retrying in {Delay}", ex.Message, retryDelay);
+            }
+            await Task.Delay(retryDelay, ct).ConfigureAwait(false);
+        }
     }
 }

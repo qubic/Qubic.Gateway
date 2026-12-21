@@ -154,7 +154,7 @@ public class OutboxAndOutageTests
         await Task.WhenAll(mon.ScanOnceAsync(default), mon.ScanOnceAsync(default));
 
         Assert.Equal(1, credited);   // ← exactly one in-process credit callback
-        Assert.Single((await store.GetDepositsAsync(default)).Where(d => d.State == DepositState.Credited));
+        Assert.Single(await store.GetDepositsAsync(default), d => d.State == DepositState.Credited);
     }
 
     // ---- Sixth-round fix #1: catch-up retries until through the fixed startup target ----
@@ -215,7 +215,7 @@ public class OutboxAndOutageTests
         var outbox = await store.GetUndeliveredOutboxAsync(default);
         var evt = Assert.Single(outbox);
         Assert.Equal("deposit.credited", evt.Type);
-        Assert.Equal("deposit.credited:dep", evt.Id);                  // stable id (natural key)
+        Assert.Equal($"deposit.credited:dep:{id.Identity}", evt.Id);   // stable id = (tx hash, recipient) (#7)
         Assert.Contains("\"txHash\":\"dep\"", evt.PayloadJson);
         Assert.False(evt.Delivered);
     }

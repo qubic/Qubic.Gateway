@@ -12,6 +12,49 @@ handled a throttled source both made the degradation worse than necessary.
 
 Not yet released — more 0.0.3 changes may land before it ships.
 
+### Fixed — reported issues (#2–#8, external mainnet testing)
+- **#4 (Critical): default config never credited deposits.** `BobChainSource` read transfers via
+  the typed `GetTransfersAsync`, whose params the public Bobs (1.5.x) reject, so no Bob ever
+  returned transfer details and every deposit stuck at `Seen`. The gateway now reads
+  `qubic_getQuTransfers` → per-hash `qubic_getTransactionReceipt`, summing the decoded QU_TRANSFER
+  legs whose destination is the identity. These calls live in the **base library** (`Qubic.Bob`
+  1.6.3: `GetQuTransfersAsync`, plus receipt `from`/`to`/`amount`/`logs[]`), not a gateway-local
+  JSON-RPC client. Validated live against a public Bob.
+- **#2 (High): 500 after the withdrawal had already started.** A non-ASCII/control idempotency key
+  reached the `Location` header (Kestrel threw) and a `/` broke the GET route — both *after* the key
+  was claimed and work began. `ValidateIdempotencyKey` now restricts the charset (ASCII letters,
+  digits, `. _ : -`), so the request is rejected with 400 *before* the claim.
+- **#5 (High): withdrawal finalized `Failed` before signing on a transient tick disagreement.**
+  Target-tick selection now WAITS for the sources to agree (like tracking waits through a halt)
+  instead of throwing an outcome; cancellation still stops it. `TickProvider.NextTargetTickAsync`
+  throws a typed `TransientTickException` and the submitter uses a waiting variant.
+- **#7 (High): one tx paying two watched addresses credited only the first.** Deposits are now keyed
+  by **(tx hash, recipient)** (composite key + per-recipient outbox id), with an idempotent SQLite
+  migration for existing rows; and the verifier/Bob read now **sum** all QU_TRANSFER legs to an
+  identity (fixing the related multi-leg under-credit). Webhook dedupe key is now (txHash, identity).
+- **#6 (Med): polling/catch-up skipped contract payouts (SendMany legs) when RPC was picked.** The
+  scan now bounds the pass by the deepest answering **Bob** and MERGES every covering source over
+  that range, so a contract payout (tx destination = contract) is captured. RPC-only unchanged.
+- **#3 (Med): conflicting terminal verdicts / balance ties.** `VerifyTxAsync` returns
+  *indeterminate* when both Confirmed and Failed reach the threshold (was: Confirmed won); a balance
+  is accepted only when exactly one value reaches the threshold (no GroupBy-order tie-break). Source
+  URLs were already de-duplicated in the engine.
+- **#8 (Low): four edges.** Deposit-only mode now returns **503** for withdrawals before claiming the
+  key; `/health` no longer flaps to 503 on each new deposit address (a resubscribe grace window);
+  `QG_API_KEY` is now required when only a master secret is set (not just with a hot wallet); and the
+  subscription resume cursor is now epoch-aware `(epoch, logId)` and passes `StartEpoch`.
+
+### Dependencies
+- **`Qubic.Bob` 1.6.1 → 1.6.3.** Adds `BobClient.GetQuTransfersAsync` and surfaces receipt
+  `from`/`to`/`amount` plus decoded `logs[]` (`BobReceiptLog`) on `TransactionReceiptResponse`, so
+  the gateway reads transfers through the typed client instead of a hand-rolled RPC client (#4/#6/#7).
+  `GetQuTransfersAsync` now also windows a wide tick range by the node's cap
+  (`BobClient.MaxQuTransfersTickSpan`) and merges the hashes, so the gateway no longer chunks or
+  hardcodes the 1000-tick limit. Also adds `BobTransferCursor` — an epoch-aware, monotonic
+  transfer-stream position (ordering, `Advance`, `ToResumeOptions`, `Int64` round-trip) — so the
+  subscription resume logic lives in the library rather than the gateway (#8.4); a legacy bare-logId
+  cursor still resumes unchanged.
+
 ### Fixed — audit log silently not written
 - **The rolling audit file (`QG_LOG_FILE`) wrote nothing in production.** On a live
   node `/data/logs` stayed empty despite the sink being configured. Root cause
@@ -65,7 +108,8 @@ Not yet released — more 0.0.3 changes may land before it ships.
   zero-TTL bypass, TTL refresh, concurrent single-flight) and the 429 cooldown
   (park/skip, retry-after-window, healthy-never-parks, 429-only classification,
   broadcast skip), plus 4 for the audit-sink fix (`AuditLoggerTests`), 2 for the tick
-  tolerance, and 8 for authoritative mode. Suite now **177** tests.
+  tolerance, and 8 for authoritative mode, plus 23 for the reported-issue fixes
+  (`IssueFixTests`). Suite now **200** tests.
 
 ## [0.0.2] — 2026-11-29
 

@@ -1,4 +1,5 @@
 using Qubic.Bob;
+using Qubic.Bob.Models;
 using Qubic.Core.Entities;
 
 namespace Qubic.Gateway.Core;
@@ -109,18 +110,53 @@ public sealed class BobChainSource : IChainSource, IDisposable
         return new TxStatusReading(kind, name, TxState.NotFound, null, null, Live: true);
     }
 
+    /// <summary>
+    /// Incoming QU to <paramref name="identity"/> in [fromTick, toTick], read the way Bob 1.5.x+
+    /// actually answers (issue #4): <see cref="BobClient.GetQuTransfersAsync"/> returns the incoming
+    /// tx hashes for the identity, then <see cref="BobClient.GetTransactionReceiptAsync"/> gives each
+    /// tx's decoded QU_TRANSFER logs. We sum the legs whose <c>destination</c> is this identity — so a
+    /// smart-contract payout (e.g. a QUTIL SendMany leg, whose tx destination is the contract, not the
+    /// user) is counted (issue #6), and several legs into the same identity in one tx are summed, not
+    /// just the first (issue #7). The old <see cref="BobClient.GetTransfersAsync"/> sent params the
+    /// public Bobs reject, so no Bob ever returned transfer details and deposits were never credited.
+    /// </summary>
     public async Task<IReadOnlyList<IncomingTransfer>> GetIncomingTransfersAsync(QubicIdentity identity, uint fromTick, uint toTick, CancellationToken ct)
     {
-        var transfers = await _bob.GetTransfersAsync(identity, fromTick, toTick, ct).ConfigureAwait(false);
+        // The library windows the range by the node's tick-span cap and merges the hashes.
+        var page = await _bob.GetQuTransfersAsync(identity, fromTick, toTick, ct).ConfigureAwait(false);
+
         var list = new List<IncomingTransfer>();
-        foreach (var t in transfers)
+        foreach (var hash in page.In)
         {
-            if (!string.Equals(t.Destination.Identity, identity.Identity, StringComparison.Ordinal)) continue;
-            if (t.Amount <= 0) continue;
-            if (t.Success == false) continue;
-            list.Add(new IncomingTransfer(t.TransactionHash, t.Source.Identity, t.Destination.Identity, t.Amount, t.Tick));
+            var receipt = await _bob.GetTransactionReceiptAsync(hash, ct).ConfigureAwait(false);
+            if (receipt is null || receipt.Executed != true) continue;
+            var (amount, from) = SumQuTransfersTo(receipt, identity.Identity);
+            if (amount > 0) list.Add(new IncomingTransfer(hash, from, identity.Identity, amount, receipt.Tick));
         }
         return list;
+    }
+
+    /// <summary>
+    /// Pure: sum the QU_TRANSFER legs of a receipt whose destination is <paramref name="identity"/>.
+    /// Falls back to the top-level (to, amount) only when NO such leg is present, so a plain transfer
+    /// (which also carries a QU_TRANSFER log) is never double-counted. Unit-tested.
+    /// </summary>
+    internal static (long amount, string from) SumQuTransfersTo(TransactionReceiptResponse r, string identity)
+    {
+        long sum = 0; string from = "";
+        foreach (var lg in r.Logs)
+            if (string.Equals(lg.LogTypeName, "QU_TRANSFER", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(lg.Destination, identity, StringComparison.Ordinal) && lg.AmountValue > 0)
+            {
+                sum += lg.AmountValue;
+                if (from.Length == 0 && !string.IsNullOrEmpty(lg.Source)) from = lg.Source!;
+            }
+        if (sum == 0 && string.Equals(r.To, identity, StringComparison.Ordinal) && r.AmountValue > 0)
+        {
+            sum = r.AmountValue;
+            from = r.From ?? "";
+        }
+        return (sum, from);
     }
 
     public async Task<string> BroadcastAsync(SignedTx signed, CancellationToken ct)

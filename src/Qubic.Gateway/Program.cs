@@ -162,13 +162,19 @@ try
     // sweeps; running them with no API key exposes signing authority to anyone who can
     // reach the port. Require QG_API_KEY, or an explicit, documented opt-out.
     var canMoveFunds = hotSigner is not DisabledSigner;
+    // A master secret (even with no hot wallet) also exposes a sensitive API: anyone who reaches
+    // the port can register deposit addresses and read deposit history (#8.3). Require a key then too.
+    var hasMasterSecret = !string.IsNullOrWhiteSpace(gwConfig.MasterDepositSecret);
+    var requiresAuth = canMoveFunds || hasMasterSecret;
     var allowNoAuth = string.Equals(S("QG_ALLOW_NO_AUTH"), "true", StringComparison.OrdinalIgnoreCase);
-    if (canMoveFunds && apiKey is null && !allowNoAuth)
+    if (requiresAuth && apiKey is null && !allowNoAuth)
         throw new InvalidOperationException(
-            "Refusing to start: a hot wallet is configured (withdrawals/sweeps are live) but QG_API_KEY is not set. " +
-            "Set QG_API_KEY to protect the /v1 API, or set QG_ALLOW_NO_AUTH=true to run without it (NOT recommended).");
-    if (canMoveFunds && apiKey is null && allowNoAuth)
-        Log.Warning("QG_ALLOW_NO_AUTH=true: the fund-moving /v1 API is running WITHOUT authentication");
+            "Refusing to start: " +
+            (canMoveFunds ? "a hot wallet is configured (withdrawals/sweeps are live)"
+                          : "a deposit master secret is configured (deposit addresses can be registered and history read)") +
+            " but QG_API_KEY is not set. Set QG_API_KEY to protect the /v1 API, or set QG_ALLOW_NO_AUTH=true to run without it (NOT recommended).");
+    if (requiresAuth && apiKey is null && allowNoAuth)
+        Log.Warning("QG_ALLOW_NO_AUTH=true: the /v1 API is running WITHOUT authentication");
     app.Use(async (ctx, next) =>
     {
         if (ctx.Request.Path.StartsWithSegments("/v1") && apiKey is not null)
@@ -295,6 +301,10 @@ try
     // --- Withdrawals ----------------------------------------------------------
     app.MapPost("/v1/withdrawals", async (WithdrawReq req, CancellationToken ct) =>
     {
+        // Deposit-only deployment (no hot wallet / signer): refuse BEFORE claiming the idempotency
+        // key or starting work (#8.1). Otherwise the key is claimed and the record settles Failed
+        // via the detached signer throw, emitting a spurious withdrawal.failed.
+        if (!canMoveFunds) return Results.Problem("withdrawals are disabled: no hot wallet or signer is configured", statusCode: 503);
         if (InputLimits.ValidateIdempotencyKey(req.IdempotencyKey) is { } kErr) return Results.BadRequest(new { error = kErr });
         if (!QubicIdentity.TryParse(req.ToIdentity ?? "", out _)) return Results.BadRequest(new { error = "invalid toIdentity" });
         if (InputLimits.ValidateAmount(req.Amount) is { } aErr) return Results.BadRequest(new { error = aErr });

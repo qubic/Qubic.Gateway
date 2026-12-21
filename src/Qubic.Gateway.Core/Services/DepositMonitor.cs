@@ -71,7 +71,18 @@ public sealed class DepositMonitor
     /// currently subscribed; if every stream is disconnected or has exited, discovery is down
     /// even while the promote loop keeps the heartbeat fresh.
     /// </summary>
-    public bool IsDiscoveryHealthy() => !UsesSubscriptionDiscovery || _nodeConnected.Values.Any(connected => connected);
+    // Registering a new deposit address intentionally resubscribes every Bob stream, so they all
+    // briefly disconnect and reconnect at once. Without a grace that reported discovery unhealthy
+    // (/health → 503) for ~1s on every address creation (#8.2). Treat discovery as healthy during
+    // a short window after a resubscribe — the reconnect is expected — and only report down once
+    // the window has passed with no stream connected (a genuine outage).
+    private static readonly TimeSpan ResubscribeGrace = TimeSpan.FromSeconds(10);
+    private DateTime _lastResubscribeUtc = DateTime.MinValue;
+
+    public bool IsDiscoveryHealthy() =>
+        !UsesSubscriptionDiscovery
+        || _nodeConnected.Values.Any(connected => connected)
+        || DateTime.UtcNow - _lastResubscribeUtc < ResubscribeGrace;
 
     /// <summary>Test-only: simulate a node's stream connecting/disconnecting.</summary>
     internal void SetNodeConnectedForTest(string node, bool connected) => SetNodeConnected(node, connected);
@@ -118,6 +129,7 @@ public sealed class DepositMonitor
 
     private void SignalResubscribe()
     {
+        _lastResubscribeUtc = DateTime.UtcNow;   // open the discovery-health grace window (#8.2)
         lock (_resubLock)
         {
             var old = _resub;
@@ -290,11 +302,15 @@ public sealed class DepositMonitor
                 }
 
                 var ids = _watched.Keys.ToList();
-                long? startLogId = await _store.GetDepositLogCursorAsync(node, ct).ConfigureAwait(false) is long lc ? lc + 1 : null;
-                var sub = await client.SubscribeTransfersAsync(
-                    new TransferSubscriptionOptions { Identities = ids, StartLogId = startLogId }, linked.Token).ConfigureAwait(false);
+                // Resume after the last durably-processed transfer. The cursor is epoch-aware
+                // (Bob resets LogId each epoch) — BobTransferCursor owns that; a legacy bare
+                // logId persisted before epoch-awareness decodes as epoch 0 and omits StartEpoch.
+                var subOpts = await _store.GetDepositLogCursorAsync(node, ct).ConfigureAwait(false) is long enc
+                    ? BobTransferCursor.FromInt64(enc).ToResumeOptions(ids)
+                    : new TransferSubscriptionOptions { Identities = ids };
+                var sub = await client.SubscribeTransfersAsync(subOpts, linked.Token).ConfigureAwait(false);
                 SetNodeConnected(node, true); // this stream is now established → discovery is up on it
-                _log.LogInformation("Bob WS {Node}: subscribed to transfers ({Count} identities, startLogId={Start})", node, ids.Count, startLogId);
+                _log.LogInformation("Bob WS {Node}: subscribed to transfers ({Count} identities, startEpoch={Epoch} startLogId={Start})", node, ids.Count, subOpts.StartEpoch, subOpts.StartLogId);
 
                 await foreach (var n in sub.WithCancellation(linked.Token).ConfigureAwait(false))
                     await HandleTransferAsync(node, n, ct).ConfigureAwait(false);
@@ -359,7 +375,14 @@ public sealed class DepositMonitor
         // before — meant a crash between the checkpoint and the insert resumed PAST an
         // un-inserted deposit, skipping it forever. Per-node so a faster stream can't
         // move another node's checkpoint past a notification it hasn't persisted.
-        _maxLogIdByNode.AddOrUpdate(node, n.LogId, (_, cur) => Math.Max(cur, n.LogId));
+        // Checkpoint is (epoch, logId)-aware (#8.4): Bob restarts LogId numbering each epoch, so a
+        // bare LogId cursor stays at the previous epoch's larger value after a flip and a resume
+        // with it replays nothing. BobTransferCursor keeps the checkpoint monotone across the
+        // boundary (epoch first, then logId) and stores as one long so the generic cursor store
+        // needs no schema change.
+        var cursor = new BobTransferCursor(n.Epoch, n.LogId);
+        _maxLogIdByNode.AddOrUpdate(node, cursor.ToInt64(),
+            (_, cur) => BobTransferCursor.Max(BobTransferCursor.FromInt64(cur), cursor).ToInt64());
     }
 
     private static long ParseAmount(JsonElement e) => e.ValueKind switch
@@ -435,24 +458,45 @@ public sealed class DepositMonitor
             uint coverTo = Math.Min(head, idx);
             if (coverTo > fromTick) ranked.Add((src, coverTo)); // has coverage past our cursor
         }
-        // Greatest coverage first; OrderByDescending is STABLE, so equal-coverage sources
-        // keep _verifier.Sources order (the prior first-source behavior on ties).
-        var ordered = ranked.OrderByDescending(r => r.coverTo).ToList();
+        // Bound the pass by the deepest answering BOB and MERGE every source covering that range
+        // (issue #6). A contract payout — e.g. a QUTIL SendMany leg — has the CONTRACT as the tx
+        // destination, so RpcChainSource (which only returns a tx whose own destination is the
+        // identity) can never see it, while Bob can. The old code scanned only the single
+        // deepest-indexed source; RPC usually indexes deepest, won every tie, and then silently
+        // skipped every contract payout in the range as the cursor advanced past it. Bounding by
+        // Bob (never past what Bob has indexed) and merging the other covering sources captures
+        // Bob's legs and RPC's direct transfers over the same range. With no Bob configured,
+        // bounding falls back to the deepest source — RPC-only deployments are unchanged.
+        bool haveBob = ranked.Any(r => r.src.Kind == SourceKind.Bob);
+        var boundLevels = ranked
+            .Where(r => !haveBob || r.src.Kind == SourceKind.Bob)
+            .Select(r => r.coverTo)
+            .Distinct()
+            .OrderByDescending(t => t)
+            .ToList();
 
         uint scannedTo = 0;
         bool scanned = false;
-        foreach (var (src, coverTo) in ordered)
+        foreach (var level in boundLevels)
         {
-            IReadOnlyList<IncomingTransfer> transfers;
-            try { transfers = await src.GetIncomingTransfersAsync(identity, fromTick, coverTo, ct).ConfigureAwait(false); }
-            catch { continue; } // this source is unavailable; fall back to the next-deepest
+            // Every source whose index covers this bound contributes over [fromTick, level].
+            var covering = ranked.Where(r => r.coverTo >= level).Select(r => r.src).ToList();
+            var merged = new List<IncomingTransfer>();
+            bool anyAnswered = false;
+            foreach (var src in covering)
+            {
+                try { merged.AddRange(await src.GetIncomingTransfersAsync(identity, fromTick, level, ct).ConfigureAwait(false)); anyAnswered = true; }
+                catch { /* this source unavailable for the range; others still count */ }
+            }
+            if (!anyAnswered) continue; // nothing answered at this bound; drop to a shallower one
 
             scanned = true;
-            scannedTo = coverTo; // we have fully covered [fromTick, coverTo] from an indexed source
-
-            foreach (var t in transfers)
+            scannedTo = level; // fully covered [fromTick, level] from an indexed source
+            var seenHashes = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var t in merged)
             {
-                if (t.Tick > coverTo) continue; // defensive: never accept beyond verified coverage
+                if (t.Tick > level) continue;          // defensive: never accept beyond verified coverage
+                if (!seenHashes.Add(t.TxHash)) continue; // same tx reported by several sources → once
                 var rec = new DepositRecord
                 {
                     TxHash = t.TxHash, UserId = watch.UserId, Identity = watch.Identity,
@@ -564,7 +608,9 @@ public sealed class DepositMonitor
 
     /// <summary>Build the durable credit event (stable id, idempotent) committed with the credit.</summary>
     private static OutboxEvent BuildCreditEvent(DepositRecord dep)
-        => OutboxEvent.For("deposit.credited", $"deposit.credited:{dep.TxHash}", new
+        // Event id is per (tx hash, recipient) so one tx paying several watched addresses emits a
+        // distinct credit event for each (issue #7). Consumers dedupe by (txHash, identity).
+        => OutboxEvent.For("deposit.credited", $"deposit.credited:{dep.Key}", new
         {
             userId = dep.UserId, identity = dep.Identity, amount = dep.Amount,
             tick = dep.Tick, txHash = dep.TxHash, creditedUtc = dep.CreditedUtc

@@ -116,9 +116,9 @@ public sealed class InMemoryStateStore : IStateStore
     public Task<IReadOnlyList<WatchRecord>> GetWatchesAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<WatchRecord>>(_watches.Values.ToList());
     public Task<uint?> GetCursorAsync(string id, CancellationToken ct) => Task.FromResult(_cursors.TryGetValue(id, out var t) ? t : (uint?)null);
     public Task SetCursorAsync(string id, uint tick, CancellationToken ct) { _cursors[id] = tick; return Task.CompletedTask; }
-    public Task<DepositRecord?> GetDepositAsync(string h, CancellationToken ct) => Task.FromResult(_deposits.TryGetValue(h, out var d) ? d : null);
-    public Task UpsertDepositAsync(DepositRecord r, CancellationToken ct) { _deposits[r.TxHash] = r; return Task.CompletedTask; }
-    public Task<bool> TryInsertDepositAsync(DepositRecord r, CancellationToken ct) => Task.FromResult(_deposits.TryAdd(r.TxHash, r));
+    public Task<DepositRecord?> GetDepositAsync(string h, CancellationToken ct) => Task.FromResult(_deposits.TryGetValue(h, out var d) ? d : _deposits.Values.FirstOrDefault(x => x.TxHash == h));
+    public Task UpsertDepositAsync(DepositRecord r, CancellationToken ct) { _deposits[r.Key] = r; return Task.CompletedTask; }
+    public Task<bool> TryInsertDepositAsync(DepositRecord r, CancellationToken ct) => Task.FromResult(_deposits.TryAdd(r.Key, r));
     public Task<IReadOnlyList<DepositRecord>> GetDepositsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<DepositRecord>>(_deposits.Values.ToList());
     public Task<long?> GetDepositLogCursorAsync(string node, CancellationToken ct) => Task.FromResult(_logCursors.TryGetValue(node, out var v) ? (long?)v : null);
     public Task SetDepositLogCursorAsync(string node, long logId, CancellationToken ct) { _logCursors[node] = logId; return Task.CompletedTask; }
@@ -137,10 +137,10 @@ public sealed class InMemoryStateStore : IStateStore
     {
         lock (_outbox)
         {
-            if (!_deposits.TryGetValue(deposit.TxHash, out var stored) || stored.State != DepositState.Seen)
+            if (!_deposits.TryGetValue(deposit.Key, out var stored) || stored.State != DepositState.Seen)
                 return Task.FromResult(false);               // already credited by a racing pass
             deposit.State = DepositState.Credited;           // the store performs the transition
-            _deposits[deposit.TxHash] = deposit;
+            _deposits[deposit.Key] = deposit;
             _outbox.TryAdd(e.Id, e);
             return Task.FromResult(true);
         }

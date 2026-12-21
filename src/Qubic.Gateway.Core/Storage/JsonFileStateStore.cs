@@ -71,9 +71,11 @@ public sealed class JsonFileStateStore : IStateStore
     // credit timestamp) BEFORE its conditional commit; without detaching, those edits sit
     // in _root and the next unrelated PersistAsync() flushes them to disk even when the
     // pass defers or loses the commit. Cloning makes the store the single writer of its state.
+    // Deposits keyed by the composite (tx hash, recipient) — DepositRecord.Key (issue #7).
+    // GetDepositAsync accepts a bare tx hash and resolves it to the matching record.
     public Task<DepositRecord?> GetDepositAsync(string h, CancellationToken ct)
-        => WithLock(() => _root.Deposits.TryGetValue(h, out var d) ? d.Clone() : null);
-    public Task UpsertDepositAsync(DepositRecord r, CancellationToken ct) => Mutate(() => _root.Deposits[r.TxHash] = r.Clone());
+        => WithLock(() => (_root.Deposits.TryGetValue(h, out var d) ? d : _root.Deposits.Values.FirstOrDefault(x => x.TxHash == h))?.Clone());
+    public Task UpsertDepositAsync(DepositRecord r, CancellationToken ct) => Mutate(() => _root.Deposits[r.Key] = r.Clone());
     public Task<IReadOnlyList<DepositRecord>> GetDepositsAsync(CancellationToken ct)
         => WithLock<IReadOnlyList<DepositRecord>>(() => _root.Deposits.Values.Select(d => d.Clone()).ToList());
 
@@ -82,8 +84,8 @@ public sealed class JsonFileStateStore : IStateStore
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_root.Deposits.ContainsKey(r.TxHash)) return false; // already known
-            _root.Deposits[r.TxHash] = r.Clone();
+            if (_root.Deposits.ContainsKey(r.Key)) return false; // already known
+            _root.Deposits[r.Key] = r.Clone();
             await PersistAsync().ConfigureAwait(false);
             return true;
         }
@@ -131,10 +133,10 @@ public sealed class JsonFileStateStore : IStateStore
         try
         {
             // Conditional on the COMMITTED state so two racing promote passes credit once.
-            if (!_root.Deposits.TryGetValue(deposit.TxHash, out var stored) || stored.State != DepositState.Seen)
+            if (!_root.Deposits.TryGetValue(deposit.Key, out var stored) || stored.State != DepositState.Seen)
                 return false;
             deposit.State = DepositState.Credited;        // reflect the transition to the caller (its callback)
-            _root.Deposits[deposit.TxHash] = deposit.Clone(); // …but retain a DETACHED copy
+            _root.Deposits[deposit.Key] = deposit.Clone(); // …but retain a DETACHED copy
             if (!_root.Outbox.ContainsKey(e.Id)) _root.Outbox[e.Id] = e.Clone();
             await PersistAsync().ConfigureAwait(false); // single atomic persist covers both writes
             return true;

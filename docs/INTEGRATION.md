@@ -58,7 +58,9 @@ The gateway's entire durable state is a small SQLite file on the `/data` volume
        "data":{ "userId":"...", "identity":"...", "amount":123, "txHash":"...", "tick": ... } }
 ```
 
-On the webhook you: **verify the HMAC**, **dedupe by `txHash`** (idempotent), then
+On the webhook you: **verify the HMAC**, **dedupe by `(txHash, identity)`** (idempotent — one
+transaction can pay several of your deposit addresses, so each recipient is a separate credit
+event with the same `txHash` but a different `identity`), then
 **credit the user** in your ledger. Never credit before the webhook — it only
 fires once the deposit is final and agreed by ≥ your policy's number of sources.
 
@@ -68,7 +70,7 @@ You can also poll `GET /v1/deposits` instead of (or in addition to) webhooks.
 WebSocket transfer subscriptions** (`QG_DEPOSIT_MODE=auto|subscription`): one
 subscription per Bob node, filtered server-side by your watched identities, with
 `LogId`-based gap-free resume across reconnects/restarts. Multiple Bobs give
-redundancy — the same transfer from several Bobs is **deduped by tx hash**, and
+redundancy — the same transfer from several Bobs is **deduped by (tx hash, recipient)**, and
 a single promote loop credits it once. This scales to very large address sets
 (push, not per-address polling). `QG_DEPOSIT_MODE=polling` falls back to
 per-address scanning for tiny deployments. Crediting always passes the finality
@@ -187,7 +189,7 @@ Always verify against the **raw** request body, before JSON parsing.
   and keep it on a private network. Whenever a hot wallet is live the gateway
   **refuses to start without `QG_API_KEY`** (opt out only on a trusted network
   with `QG_ALLOW_NO_AUTH=true`).
-- **Webhooks:** verify the HMAC and dedupe by id / tx hash; make handlers
+- **Webhooks:** verify the HMAC and dedupe by id / (tx hash, recipient); make handlers
   idempotent (a webhook may be retried).
 - **Finality policy:** keep ≥ 2 sources (`QG_MIN_SOURCES`) so a single lagging
   or forked endpoint can never cause a false credit. If you run your **own** Bob

@@ -23,7 +23,9 @@ public class TickAndConfigTests
         var cfg = Cfg();
         var v = new MultiSourceVerifier(new[] { new FakeSource(SourceKind.Rpc) { Tick = 1000 }, new FakeSource(SourceKind.Bob) { Tick = 1050 } }, cfg);
         var tp = new TickProvider(v, cfg);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => tp.NextTargetTickAsync(default));
+        // Transient (retryable) condition — a subclass of InvalidOperationException so existing
+        // catchers still work, but the submitter's waiting path catches this specific type (#5).
+        await Assert.ThrowsAsync<TransientTickException>(() => tp.NextTargetTickAsync(default));
     }
 
     [Fact]

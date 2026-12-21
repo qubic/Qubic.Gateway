@@ -8,6 +8,15 @@ public sealed class DepositRecord
     public required string TxHash { get; set; }
     public required string UserId { get; set; }
     public required string Identity { get; set; }
+
+    /// <summary>
+    /// Storage key. Deposits are keyed by (tx hash, recipient), NOT tx hash alone, so one
+    /// transaction that pays several watched addresses credits each of them (issue #7) — and the
+    /// matching outbox id keeps the credit events distinct. Falls back to the bare hash when no
+    /// identity is set.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string Key => string.IsNullOrEmpty(Identity) ? TxHash : $"{TxHash}:{Identity}";
     public long Amount { get; set; }
     public uint Tick { get; set; }
     public DepositState State { get; set; } = DepositState.Seen;

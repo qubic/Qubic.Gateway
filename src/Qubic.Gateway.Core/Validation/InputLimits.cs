@@ -26,8 +26,23 @@ public static class InputLimits
     /// <summary>Null if valid; otherwise a 400-worthy reason.</summary>
     public static string? ValidateUserId(string? userId) => CheckString(userId, "userId", MaxUserIdLength);
 
-    /// <summary>Null if valid; otherwise a 400-worthy reason.</summary>
-    public static string? ValidateIdempotencyKey(string? key) => CheckString(key, "idempotencyKey", MaxIdempotencyKeyLength);
+    /// <summary>
+    /// Null if valid; otherwise a 400-worthy reason. Beyond length, the key's CHARSET is
+    /// restricted to ASCII letters/digits and <c>. _ : -</c> so it is safe to place verbatim in
+    /// the <c>Location</c> header and as a single <c>GET /v1/withdrawals/{key}</c> path segment:
+    /// a non-ASCII/control character otherwise made Kestrel throw on the response header AFTER the
+    /// withdrawal had already been claimed and started (so the client saw 500 and retried while
+    /// the payout proceeded), and a <c>/</c> made the GET lookup 404. Rejecting here means the
+    /// 400 happens BEFORE the claim. The allowed set still covers UUIDs and typical invoice refs.
+    /// </summary>
+    public static string? ValidateIdempotencyKey(string? key)
+    {
+        if (CheckString(key, "idempotencyKey", MaxIdempotencyKeyLength) is { } err) return err;
+        foreach (var ch in key!)
+            if (!(char.IsAsciiLetterOrDigit(ch) || ch is '.' or '_' or ':' or '-'))
+                return "idempotencyKey may contain only ASCII letters, digits, and . _ : -";
+        return null;
+    }
 
     /// <summary>Null if valid; otherwise a 400-worthy reason. Enforces positivity and the absurd-amount ceiling.</summary>
     public static string? ValidateAmount(long amount) =>
