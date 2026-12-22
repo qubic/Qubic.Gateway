@@ -19,6 +19,18 @@ cleanup. No release yet.
   balance was read as-of, so a deposit that arrives while the sweep is in flight (and was not part
   of the swept amount) correctly stays `Credited`. A different address's deposits are left untouched,
   and an already-`Swept` record is never relabelled by a later sweep.
+- **#10 (High): adding a deposit address replayed the whole epoch and missed live deposits.** While
+  Bob was backfilling it emits a `catchUpProgress` ping every 100k logs; the ping carries an epoch
+  but no `logId`, so `TransferNotification.LogId` deserialized to `0`. On a fresh process (empty
+  in-memory checkpoint map) that `(epoch, 0)` seeded a node's resume checkpoint and, once persisted,
+  made the next re-subscribe (e.g. triggered by `POST /v1/deposit-addresses`) resume at
+  `startLogId=1` — replaying the whole epoch and never seeing a subsequent deposit live. The deposit
+  monitor now (a) ignores any notification without a real `logId` (`logId <= 0`) so a progress/keepalive
+  ping neither credits nor moves the checkpoint, and (b) preloads each node's in-memory checkpoint
+  from its durable cursor at startup so advances always go through `BobTransferCursor.Max` and a
+  stray low cursor can never regress a node that has already progressed. (Root cause also fixed in
+  the `Qubic.Bob` library — see below — so the library's internal reconnect no longer resumes at
+  `startLogId=1` either; the gateway fix is self-contained and does not require that bump.)
 
 ### Fixed — external code review (dev branch)
 - **H1 (High): `/health` returned 503 forever in authoritative mode → container restart loop.**

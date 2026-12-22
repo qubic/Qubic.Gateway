@@ -87,6 +87,30 @@ public sealed class DepositMonitor
     /// <summary>Test-only: simulate a node's stream connecting/disconnecting.</summary>
     internal void SetNodeConnectedForTest(string node, bool connected) => SetNodeConnected(node, connected);
 
+    /// <summary>Test-only: drive one transfer notification through the real handler.</summary>
+    internal Task HandleTransferForTestAsync(string node, TransferNotification n, CancellationToken ct = default)
+        => HandleTransferAsync(node, n, ct);
+
+    /// <summary>Test-only: read a node's in-memory resume checkpoint (null if unset).</summary>
+    internal long? NodeCheckpointForTest(string node)
+        => _maxLogIdByNode.TryGetValue(node, out var v) ? v : null;
+
+    /// <summary>Test-only: run the startup checkpoint preload.</summary>
+    internal Task PreloadNodeCheckpointsForTestAsync(CancellationToken ct = default)
+        => PreloadNodeCheckpointsAsync(ct);
+
+    // Preload each node's in-memory resume checkpoint from its durable cursor at startup. Then the
+    // first notification after a (re)start advances the checkpoint through BobTransferCursor.Max
+    // instead of replacing an absent entry — so a stray low cursor (a replayed or out-of-order
+    // frame) can never regress a node that has already progressed. Belt-and-braces with the
+    // logId<=0 guard in HandleTransferAsync (issue #10).
+    private async Task PreloadNodeCheckpointsAsync(CancellationToken ct)
+    {
+        foreach (var node in _bobNodes)
+            if (await _store.GetDepositLogCursorAsync(node, ct).ConfigureAwait(false) is long enc)
+                _maxLogIdByNode[node] = enc;
+    }
+
     public DepositMonitor(MultiSourceVerifier verifier, TickProvider tick, IStateStore store, GatewayConfig cfg,
         ILogger<DepositMonitor>? log = null, IReadOnlyList<string>? bobNodes = null)
     {
@@ -189,6 +213,8 @@ public sealed class DepositMonitor
     {
         foreach (var w in await _store.GetWatchesAsync(ct).ConfigureAwait(false))
             _watched[w.Identity] = w.UserId;
+
+        await PreloadNodeCheckpointsAsync(ct).ConfigureAwait(false);
 
         _log.LogInformation("Deposit discovery: Bob subscription on {Nodes} node(s), {Count} address(es) watched",
             _bobNodes.Count, _watched.Count);
@@ -343,6 +369,14 @@ public sealed class DepositMonitor
     private async Task HandleTransferAsync(string node, TransferNotification n, CancellationToken ct)
     {
         if (n.CatchUpComplete) return;
+
+        // Catch-up PROGRESS pings (Bob emits one every 100k logs while backfilling) — and any
+        // keepalive frame — carry an epoch but NO logId, so TransferNotification.LogId deserializes
+        // to 0. They are not real transfers: they must neither be credited nor move THIS node's
+        // resume checkpoint. Letting (epoch, 0) into the checkpoint makes the next (re)subscribe
+        // resume at startLogId=1 and replay the whole epoch, so a deposit that lands after the ping
+        // is never seen live (issue #10). A real incoming transfer always has logId >= 1.
+        if (n.LogId <= 0) return;
 
         var to = n.Body?.To;
         if (!string.IsNullOrEmpty(n.TxHash) && !string.IsNullOrEmpty(to)

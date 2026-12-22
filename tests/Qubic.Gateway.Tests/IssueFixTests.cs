@@ -335,4 +335,82 @@ public class IssueFixTests
         Assert.Equal(0, await SweepDepositLinker.LinkCompletedSweepAsync(store, id, "secondsweep", sweptAsOfTick: 100, default));
         Assert.Equal("firstsweep", (await store.GetDepositsAsync(default)).Single().SweepTxHash);
     }
+
+    // ---------- #10: catch-up progress ping must not reset the resume cursor -----
+    // Bob emits a catchUpProgress ping every 100k logs while backfilling. It has an epoch but no
+    // logId, so TransferNotification.LogId deserializes to 0. Before the fix, that (epoch, 0) could
+    // replace an absent in-memory checkpoint and, once persisted, make the next (re)subscribe resume
+    // at startLogId=1 — replaying the whole epoch and missing a live deposit.
+
+    // NOTE: the `node` string below (e.g. "https://bob.example", an RFC 2606 reserved placeholder)
+    // is only a dictionary KEY for the per-node checkpoint map — it is never dialed. These tests
+    // drive the handler and the preload directly and never call StartAsync, so no WebSocket client
+    // is created and no network connection is ever opened.
+    private static DepositMonitor SubMonitor(IStateStore store, string node)
+    {
+        var cfg = new GatewayConfig { RpcUrl = "x", BobUrls = new[] { node }, DepositMode = DepositDetectionMode.Subscription };
+        var a = new FakeSource(SourceKind.Rpc) { Tick = 100 };
+        var v = new MultiSourceVerifier(new[] { a }, cfg);
+        return new DepositMonitor(v, new TickProvider(v, cfg), store, cfg, bobNodes: new[] { node });
+    }
+
+    [Fact]
+    public async Task A_catchup_progress_ping_does_not_move_the_resume_checkpoint()
+    {
+        const string node = "https://bob.example";
+        var store = new InMemoryStateStore();
+        var start = new BobTransferCursor(244, 11_146_565).ToInt64();
+        await store.SetDepositLogCursorAsync(node, start, default);
+
+        var mon = SubMonitor(store, node);
+        await mon.PreloadNodeCheckpointsForTestAsync();
+
+        // A catchUpProgress ping: epoch present, no logId (=> 0), not complete, no transfer body.
+        await mon.HandleTransferForTestAsync(node, new TransferNotification { Epoch = 244, LogId = 0 });
+
+        Assert.Equal(start, mon.NodeCheckpointForTest(node));
+        var opts = BobTransferCursor.FromInt64(mon.NodeCheckpointForTest(node)!.Value).ToResumeOptions(new[] { "A" });
+        Assert.Equal(11_146_566, opts.StartLogId);   // resumes AFTER the last real log, NOT at 1
+    }
+
+    [Fact]
+    public async Task A_catchup_progress_ping_before_any_transfer_cannot_seed_the_checkpoint_at_one()
+    {
+        // The reported path: fresh process, empty in-memory map, a progress ping arrives first.
+        const string node = "https://bob.example";
+        var mon = SubMonitor(new InMemoryStateStore(), node);
+
+        await mon.HandleTransferForTestAsync(node, new TransferNotification { Epoch = 244, LogId = 0 });
+
+        Assert.Null(mon.NodeCheckpointForTest(node));   // the ping was ignored entirely — nothing stored
+    }
+
+    [Fact]
+    public async Task A_real_transfer_advances_the_checkpoint()
+    {
+        const string node = "https://bob.example";
+        var mon = SubMonitor(new InMemoryStateStore(), node);
+
+        await mon.HandleTransferForTestAsync(node, new TransferNotification { Epoch = 244, LogId = 11_146_570 });
+
+        Assert.Equal(new BobTransferCursor(244, 11_146_570).ToInt64(), mon.NodeCheckpointForTest(node));
+    }
+
+    [Fact]
+    public async Task Preloaded_checkpoint_plus_Max_rejects_a_lower_out_of_order_logid()
+    {
+        // Preload restores the stored high-water mark so even a lower real logId (replay / reorder)
+        // cannot regress the checkpoint.
+        const string node = "https://bob.example";
+        var store = new InMemoryStateStore();
+        var high = new BobTransferCursor(244, 11_146_565).ToInt64();
+        await store.SetDepositLogCursorAsync(node, high, default);
+
+        var mon = SubMonitor(store, node);
+        await mon.PreloadNodeCheckpointsForTestAsync();
+
+        await mon.HandleTransferForTestAsync(node, new TransferNotification { Epoch = 244, LogId = 10_000_000 });
+
+        Assert.Equal(high, mon.NodeCheckpointForTest(node));   // Max kept the higher stored value
+    }
 }
