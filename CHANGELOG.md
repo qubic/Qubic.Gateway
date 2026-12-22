@@ -49,6 +49,33 @@ cleanup. No release yet.
   delivery log line (delivered / rejected / timed-out / failed) now carries `attempt=N`, so a
   struggling event is visible without correlating across lines.
 
+### Fixed — code-review low/info items
+- **L6: undisposed `HMACSHA256` per webhook delivery** — now uses the static `HMACSHA256.HashData`
+  (no per-attempt instance to leak).
+- **L7: `EngineRunner` ignored the host's startup-cancellation token** — a host that aborts startup
+  (the engine's resume/reconcile can block up to `TrackMaxDuration`) now actually stops the engine,
+  via a registration bridging the startup token to the engine CTS; long-lived loops still stop via
+  `StopAsync`.
+- **I5: misleading "durable backoff" comment** in the webhook pump — reworded; retries are at a fixed
+  pump interval (by design, so a broken webhook stays loud), not exponential backoff.
+- **I6: audit-log retention was 31 *files*, not 31 *days*** — `RollingInterval.Day` + size-rolling +
+  `retainedFileCountLimit: 31` evicted older files on a busy day well before 31 days. Retention is now
+  time-based (`retainedFileTimeLimit: 31 days`) with the file count kept only as a safety ceiling
+  (100); README updated to match.
+
+### Changed — dead code removed (code-review scan)
+- Removed `GatewayConfig.TickPollInterval` — a config knob the engine never honored (polling uses
+  `DepositPollInterval`, tracking uses `TrackPollInterval`), so exposing it only misled integrators.
+- Added a composite-key caveat to `IStateStore.GetDepositAsync` (returns an arbitrary record for a
+  hash paying several addresses; not used on any production path).
+- Corrected the stale `SignedTx.Tx` doc: broadcast always sends `Raw` (Bob and RPC alike); `Tx` is
+  the typed form retained for inspection, not for broadcasting.
+- **Kept by design** (public DTOs/members on the `IChainSource`/`ISigner`/`IDepositAddressProvider`
+  extension seams — the library exists for integrators to implement these, so "the reference engine
+  doesn't read it" does not make it dead): `IncomingTransfer.FromIdentity`,
+  `TxStatusReading.MoneyFlew/Tick`, `SignedTx.Tx`, `IDepositAddressProvider.HasSeeds` (+ impls),
+  `DepositAddress.HasSeed`, `TickProvider.LastEffectiveOffset`, and `DepositMonitor.EffectiveMode`.
+
 ## [0.0.3] — 2026-12-21
 
 Robustness work prompted by a 22-hour epoch-transition stress run, during which a

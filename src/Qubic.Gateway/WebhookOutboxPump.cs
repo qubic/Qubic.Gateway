@@ -67,8 +67,10 @@ public sealed class WebhookOutboxPump : IHostedService
                     // e.Attempts counts prior FAILURES, so this delivery is attempt #(Attempts + 1).
                     var ok = await _webhooks.TryDeliverAsync(e.Type, e.Id, e.PayloadJson, e.Attempts + 1, ct).ConfigureAwait(false);
                     if (ok) await _store.MarkOutboxDeliveredAsync(e.Id, ct).ConfigureAwait(false);
-                    // else: record the failed attempt and leave it undelivered; retried next
-                    // cycle (durable backoff). The counter lets operators see a struggling event.
+                    // else: record the failed attempt and leave it undelivered; retried on the next
+                    // pump cycle (a fixed interval — NOT exponential backoff; a persistently failing
+                    // endpoint is retried every cycle, by design, so a broken webhook stays loud).
+                    // The counter lets operators see a struggling event.
                     else await _store.IncrementOutboxAttemptsAsync(e.Id, ct).ConfigureAwait(false);
                 }
             }

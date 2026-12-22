@@ -13,6 +13,9 @@ namespace Qubic.Gateway.Core;
 /// </summary>
 public sealed record DepositAddress(string UserId, string Seed, QubicIdentity Identity)
 {
+    /// <summary>True when this address carries its controlling seed (local derivation). False for a
+    /// remote/seedless provider — part of the provider contract, so an integrator building against
+    /// the library can branch signing on it even though the reference host uses the signer factory.</summary>
     public bool HasSeed => !string.IsNullOrEmpty(Seed);
 }
 

@@ -17,7 +17,14 @@ public interface IStateStore
     Task<uint?> GetCursorAsync(string identity, CancellationToken ct);
     Task SetCursorAsync(string identity, uint tick, CancellationToken ct);
 
-    // Deposits (keyed by tx hash)
+    // Deposits (keyed by (tx hash, recipient) — see DepositRecord.Key)
+    /// <summary>
+    /// Look up a deposit by tx hash. CAVEAT: deposits are keyed by (tx hash, recipient), so one
+    /// transaction that paid several watched addresses has multiple records under the same hash;
+    /// this returns an arbitrary one of them. Fine for the single-recipient lookups in tests, but a
+    /// caller that must be correct for multi-recipient payments should enumerate
+    /// <see cref="GetDepositsAsync"/> and match on identity instead. (Not used on any production path.)
+    /// </summary>
     Task<DepositRecord?> GetDepositAsync(string txHash, CancellationToken ct);
     Task UpsertDepositAsync(DepositRecord record, CancellationToken ct);
     /// <summary>Atomic insert-if-not-exists. Returns true if newly inserted, false if the tx hash already existed. Dedups concurrent notifications from multiple Bobs.</summary>

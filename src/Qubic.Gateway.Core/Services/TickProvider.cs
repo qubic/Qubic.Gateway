@@ -43,7 +43,7 @@ public sealed class TickProvider
     public bool IsLastFresh(TimeSpan maxAge) => Last is not null && DateTime.UtcNow - LastUpdatedUtc <= maxAge;
     /// <summary>Estimated milliseconds per tick from recent samples, or null until enough data.</summary>
     public double? EstimatedTickMs { get; private set; }
-    /// <summary>The offset (ticks) chosen for the most recent target-tick resolution.</summary>
+    /// <summary>The offset (ticks) chosen for the most recent target-tick resolution (exposed for operator observability / dashboards).</summary>
     public uint LastEffectiveOffset { get; private set; }
 
     public async Task<TickConsensus> GetConsensusAsync(CancellationToken ct)

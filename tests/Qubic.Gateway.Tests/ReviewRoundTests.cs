@@ -321,7 +321,7 @@ public class ReviewRoundTests
         var cfg = new GatewayConfig
         {
             RpcUrl = "x", BobUrls = Array.Empty<string>(), MinAgreeingSources = 1,
-            TrackPollInterval = TimeSpan.FromMilliseconds(20), TickPollInterval = TimeSpan.FromMilliseconds(20)
+            TrackPollInterval = TimeSpan.FromMilliseconds(20)
         };
         var src = new FakeSource(SourceKind.Rpc) { Tick = 1000 };
         src.SetTx("faketx1", TxState.Confirmed); // so tracking terminates on the first poll
@@ -354,7 +354,7 @@ public class ReviewRoundTests
         var cfg = new GatewayConfig
         {
             RpcUrl = "x", BobUrls = Array.Empty<string>(), MinAgreeingSources = 1,
-            DepositPollInterval = TimeSpan.FromMilliseconds(30), TickPollInterval = TimeSpan.FromMilliseconds(10)
+            DepositPollInterval = TimeSpan.FromMilliseconds(30)
         };
         var src = new FakeSource(SourceKind.Rpc) { Tick = 100 };
         var verifier = new MultiSourceVerifier(new[] { src }, cfg);

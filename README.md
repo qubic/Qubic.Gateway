@@ -130,7 +130,7 @@ idempotent on the tx hash.
 
 Every decision and action is logged as a structured, timestamped event (Serilog
 → console, and → a **rolling daily file** when `QG_LOG_FILE` is set — kept 31
-days, rolled at 50 MB): tick-consensus and target-tick choices, per-source
+days, rolled at 50 MB, capped at the 100 most recent files): tick-consensus and target-tick choices, per-source
 broadcast acceptance, resend decisions (with the reason), deposit seen/credited
 (with which sources confirmed), withdrawal accepted / idempotency hits /
 resolution, and every webhook attempt.

@@ -24,7 +24,12 @@ public static class AuditLogger
         "[{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} {Level:u3}] {Message:lj}{NewLine}{Exception}";
 
     public const long FileSizeLimitBytes = 50L * 1024 * 1024;
-    public const int RetainedFileCount = 31;
+    /// <summary>Audit retention window. Time-based so "kept N days" holds even when a busy day
+    /// rolls several size-limited files (a plain file COUNT would then evict far sooner than N days).</summary>
+    public const int RetainedDays = 31;
+    /// <summary>Safety ceiling on the number of retained files, so a pathological roll-storm can't
+    /// grow the log dir without bound; in normal operation the time window governs.</summary>
+    public const int RetainedFileCount = 100;
 
     /// <param name="logFile">Rolling-file path, or null/empty for console only.</param>
     /// <param name="selfLog">Where Serilog's internal sink errors go (default: stderr).</param>
@@ -51,7 +56,8 @@ public static class AuditLogger
                 rollingInterval: RollingInterval.Day,
                 rollOnFileSizeLimit: true,
                 fileSizeLimitBytes: FileSizeLimitBytes,
-                retainedFileCountLimit: RetainedFileCount);
+                retainedFileCountLimit: RetainedFileCount,
+                retainedFileTimeLimit: TimeSpan.FromDays(RetainedDays));
                 // NB: deliberately NO shared:true — see class remarks (defect 1).
         }
         return cfg.CreateLogger();

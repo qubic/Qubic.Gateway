@@ -34,7 +34,7 @@ public sealed class WebhookDispatcher
     public async Task<bool> TryDeliverAsync(string eventType, string eventId, string body, int attempt = 1, CancellationToken ct = default)
     {
         if (!Enabled) return false;
-        var sig = Convert.ToHexString(new HMACSHA256(_secret).ComputeHash(Encoding.UTF8.GetBytes(body))).ToLowerInvariant();
+        var sig = Convert.ToHexString(HMACSHA256.HashData(_secret, Encoding.UTF8.GetBytes(body))).ToLowerInvariant();
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Post, _url);

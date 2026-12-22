@@ -3,10 +3,11 @@ using Qubic.Core.Entities;
 namespace Qubic.Gateway.Core;
 
 /// <summary>
-/// A signed transaction ready to broadcast. <see cref="Raw"/> is always present
-/// (the signed wire bytes); <see cref="Tx"/> is the typed transaction when it
-/// was signed locally (lets the RPC client broadcast it). A remote/HSM signer
-/// returns only <see cref="Raw"/> — such a tx broadcasts via Bob, not RPC.
+/// A signed transaction ready to broadcast. <see cref="Raw"/> is always present and is what
+/// every broadcast path sends — Bob and RPC alike broadcast the raw wire bytes. <see cref="Tx"/>
+/// is the typed transaction when it was signed locally, or null for a remote/HSM signer that
+/// returns only the wire bytes. It is retained so a caller can inspect the typed form (e.g. to
+/// verify <see cref="Raw"/> equals the signed transaction's wire bytes), NOT for broadcasting.
 /// </summary>
 public sealed record SignedTx(string Hash, byte[] Raw, QubicTransaction? Tx);
 

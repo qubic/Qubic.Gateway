@@ -144,7 +144,6 @@ public sealed class GatewayConfig
     public uint DepositVerifyWindowTicks { get; init; } = 5;
 
     // --- Polling ---------------------------------------------------------
-    public TimeSpan TickPollInterval { get; init; } = TimeSpan.FromSeconds(1);
     public TimeSpan DepositPollInterval { get; init; } = TimeSpan.FromSeconds(3);
     public TimeSpan TrackPollInterval { get; init; } = TimeSpan.FromSeconds(1);
 

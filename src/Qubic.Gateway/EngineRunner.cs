@@ -23,6 +23,12 @@ public sealed class EngineRunner : IHostedService
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        // The engine's startup (interrupted-withdrawal resume/reconcile) can block for up to
+        // TrackMaxDuration per indeterminate attempt. Bridge the host's startup-cancellation token
+        // to the engine's own CTS so a host that aborts startup actually stops the engine, instead
+        // of the abort being ignored until StopAsync. The registration is disposed once startup
+        // returns; the long-lived loops keep running on _cts.Token, which StopAsync cancels.
+        using var reg = cancellationToken.Register(static s => ((CancellationTokenSource)s!).Cancel(), _cts);
         await _engine.StartAsync(_cts.Token);
         _log.LogInformation("Engine started; settlement events persisted to the durable outbox for webhook delivery");
     }
